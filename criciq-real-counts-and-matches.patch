@@ -1,0 +1,1980 @@
+From c44f6d519ff88b140a6da1a3b20fb5a5d04908bd Mon Sep 17 00:00:00 2001
+From: Abd24205 <abdullahboot110@gmail.com>
+Date: Tue, 22 Dec 2026 09:21:53 +0530
+Subject: [PATCH] Real dashboard counts, matches API and match pages
+
+The dashboard's headline numbers were typed into the API and the match
+list was a hardcoded array. Both now come from the database.
+
+- /api/v1/dashboard counts matches, players, teams and deliveries.
+- /api/v1/matches lists matches newest first with team, format, season
+  and pagination filters, plus the formats, seasons and per-season
+  counts the UI needs.
+- /api/v1/matches/{id} returns innings totals, batting and bowling
+  scorecards and the top performer in each innings.
+- New /matches and /matches/[matchId] pages, wired into the dashboard
+  nav and its View all link, with the scorecard laid out as cards on
+  narrow screens.
+- The invented chart and team split on the dashboard are replaced with
+  matches by season and a real dataset coverage panel.
+- README documents the API.
+---
+ README.md                               |  22 ++
+ backend/app/api/v1/dashboard.py         |  45 +++
+ backend/app/api/v1/matches.py           | 469 ++++++++++++++++++++++++
+ backend/app/main.py                     |  18 +-
+ frontend/app/matches/[matchId]/page.tsx | 408 +++++++++++++++++++++
+ frontend/app/matches/page.tsx           | 301 +++++++++++++++
+ frontend/app/page.tsx                   | 349 +++++++++---------
+ frontend/lib/api.ts                     | 150 ++++++++
+ 8 files changed, 1565 insertions(+), 197 deletions(-)
+ create mode 100644 backend/app/api/v1/dashboard.py
+ create mode 100644 backend/app/api/v1/matches.py
+ create mode 100644 frontend/app/matches/[matchId]/page.tsx
+ create mode 100644 frontend/app/matches/page.tsx
+
+diff --git a/README.md b/README.md
+index 8ca57fa..0a0c0ba 100644
+--- a/README.md
++++ b/README.md
+@@ -6,6 +6,7 @@ CricIQ is a full-stack cricket analytics application designed to help users expl
+ 
+ ## Features
+ 
++- Match list, with a full scorecard for every match
+ - Player search and profiles
+ - Batting and bowling statistics
+ - Player comparison
+@@ -26,6 +27,27 @@ CricIQ is a full-stack cricket analytics application designed to help users expl
+ | Data processing | Pandas, NumPy |
+ | Data source | Cricsheet |
+ 
++## API
++
++Everything is served under `/api/v1`:
++
++| Endpoint | What it returns |
++|---|---|
++| `GET /dashboard` | Counts read straight from the database |
++| `GET /matches` | Match list, newest first. Filters: `team_id`, `match_format`, `season`, `limit`, `offset` |
++| `GET /matches/{id}` | One match with innings totals, batting and bowling scorecards, and the top performer in each innings |
++| `GET /players/search?q=` | Player search across names, aliases and profiles |
++| `GET /players/{id}` | Player profile |
++| `GET /players/{id}/batting` | Batting statistics, optional `match_format` |
++| `GET /players/{id}/bowling` | Bowling statistics, optional `match_format` |
++| `GET /players/{id}/shot-analysis` | Scoring distribution and phase splits |
++| `GET /players/{id}/insights` | Strengths and weaknesses, with minimum-sample gates |
++| `POST /players/compare` | Two to four players side by side |
++| `GET /matchups/?batter_id=&bowler_id=` | Batter versus bowler record |
++| `GET /teams/` | Teams, with matches played |
++| `GET /teams/{id}` | Team overview |
++| `GET /teams/{id}/head-to-head/{opponent_id}` | Head to head record |
++
+ ## Project Structure
+ 
+ ```text
+diff --git a/backend/app/api/v1/dashboard.py b/backend/app/api/v1/dashboard.py
+new file mode 100644
+index 0000000..dfd0c13
+--- /dev/null
++++ b/backend/app/api/v1/dashboard.py
+@@ -0,0 +1,45 @@
++from fastapi import APIRouter, Depends
++from sqlalchemy import func, select
++from sqlalchemy.orm import Session
++
++from app.api.v1.players import get_db
++from app.models import Delivery, Player, Team
++
++
++router = APIRouter(prefix="/dashboard", tags=["Dashboard"])
++
++
++@router.get("")
++def dashboard(db: Session = Depends(get_db)):
++    """Counts taken from the database itself.
++
++    A match counts as analysed once it has at least one delivery stored,
++    so an ingested fixture with no ball-by-ball data is not reported as
++    analysed.
++    """
++
++    matches_analysed = db.scalar(
++        select(func.count(func.distinct(Delivery.match_id)))
++    ) or 0
++
++    players_tracked = db.scalar(
++        select(func.count(Player.id))
++    ) or 0
++
++    teams_covered = db.scalar(
++        select(func.count(Team.id))
++    ) or 0
++
++    deliveries_analysed = db.scalar(
++        select(func.count(Delivery.id))
++    ) or 0
++
++    return {
++        "status": "success",
++        "data": {
++            "matches_analysed": matches_analysed,
++            "players_tracked": players_tracked,
++            "teams_covered": teams_covered,
++            "deliveries_analysed": deliveries_analysed,
++        },
++    }
+diff --git a/backend/app/api/v1/matches.py b/backend/app/api/v1/matches.py
+new file mode 100644
+index 0000000..9ac8c46
+--- /dev/null
++++ b/backend/app/api/v1/matches.py
+@@ -0,0 +1,469 @@
++from fastapi import APIRouter, Depends, HTTPException, Query
++from sqlalchemy import case, func, select
++from sqlalchemy.orm import Session
++
++from app.api.v1.players import get_db
++from app.analytics.bowling import BOWLER_CREDITED_DISMISSALS
++from app.models import (
++    Competition,
++    Delivery,
++    DeliveryWicket,
++    Innings,
++    Match,
++    Player,
++    Team,
++    Venue,
++)
++
++
++router = APIRouter(prefix="/matches", tags=["Matches"])
++
++
++def _overs(legal_balls: int) -> str:
++    """Cricket overs notation: 4.3 means four overs and three balls."""
++    return f"{legal_balls // 6}.{legal_balls % 6}"
++
++
++def _team_summary(team: Team | None):
++    if team is None:
++        return None
++    return {
++        "id": team.id,
++        "name": team.name,
++        "short_name": team.short_name,
++    }
++
++
++def _load_teams(db: Session, team_ids: set[int]) -> dict[int, Team]:
++    if not team_ids:
++        return {}
++    rows = db.execute(
++        select(Team).where(Team.id.in_(team_ids))
++    ).scalars().all()
++    return {team.id: team for team in rows}
++
++
++def _innings_by_match(db: Session, match_ids: list[int]) -> dict[int, list]:
++    if not match_ids:
++        return {}
++
++    rows = db.execute(
++        select(
++            Innings.id.label("innings_id"),
++            Innings.match_id,
++            Innings.innings_number,
++            Innings.batting_team_id,
++            Innings.runs_scored,
++            Innings.legal_balls_bowled,
++            Innings.target_runs,
++        )
++        .where(Innings.match_id.in_(match_ids))
++        .order_by(Innings.match_id, Innings.innings_number)
++    ).all()
++
++    grouped: dict[int, list] = {}
++    for row in rows:
++        grouped.setdefault(row.match_id, []).append(row)
++    return grouped
++
++
++def _wicket_counts(db: Session, innings_ids: list[int]) -> dict[int, int]:
++    """Wickets lost per innings, excluding retired hurt.
++
++    Retired hurt is not a wicket in the scoreline, which is also how the
++    batting and bowling analytics treat it.
++    """
++
++    if not innings_ids:
++        return {}
++
++    rows = db.execute(
++        select(Delivery.innings_id, func.count(DeliveryWicket.id))
++        .join(DeliveryWicket, DeliveryWicket.delivery_id == Delivery.id)
++        .where(
++            Delivery.innings_id.in_(innings_ids),
++            DeliveryWicket.dismissal_kind != "retired hurt",
++        )
++        .group_by(Delivery.innings_id)
++    ).all()
++
++    return {innings_id: count for innings_id, count in rows}
++
++
++def _venue_and_competition(db: Session, match: Match):
++    venue = db.get(Venue, match.venue_id) if match.venue_id else None
++    competition = (
++        db.get(Competition, match.competition_id)
++        if match.competition_id
++        else None
++    )
++    return venue, competition
++
++
++@router.get("")
++def list_matches(
++    team_id: int | None = Query(default=None),
++    match_format: str | None = Query(default=None),
++    season: str | None = Query(default=None),
++    limit: int = Query(default=20, ge=1, le=100),
++    offset: int = Query(default=0, ge=0),
++    db: Session = Depends(get_db),
++):
++    """Matches newest first, with each innings total.
++
++    There is no home or away side in the source data, so teams are
++    reported in the order they batted.
++    """
++
++    query = select(Match)
++
++    if team_id is not None:
++        query = query.where(
++            Match.id.in_(
++                select(Innings.match_id).where(
++                    Innings.batting_team_id == team_id
++                )
++            )
++        )
++
++    if match_format:
++        query = query.where(
++            Match.match_format == match_format.strip().upper()
++        )
++
++    if season:
++        query = query.where(Match.season == season.strip())
++
++    total = db.scalar(
++        select(func.count()).select_from(query.subquery())
++    ) or 0
++
++    matches = db.execute(
++        query
++        .order_by(Match.match_date.desc(), Match.id.desc())
++        .limit(limit)
++        .offset(offset)
++    ).scalars().all()
++
++    match_ids = [match.id for match in matches]
++    innings_map = _innings_by_match(db, match_ids)
++
++    wicket_counts = _wicket_counts(
++        db,
++        [row.innings_id for rows in innings_map.values() for row in rows],
++    )
++
++    team_ids = set()
++    for match in matches:
++        if match.winner_team_id:
++            team_ids.add(match.winner_team_id)
++        for row in innings_map.get(match.id, []):
++            team_ids.add(row.batting_team_id)
++
++    teams = _load_teams(db, team_ids)
++
++    data = []
++    for match in matches:
++        venue, competition = _venue_and_competition(db, match)
++
++        innings = [
++            {
++                "number": row.innings_number,
++                "team": _team_summary(teams.get(row.batting_team_id)),
++                "runs": row.runs_scored,
++                "wickets": wicket_counts.get(row.innings_id, 0),
++                "legal_balls": row.legal_balls_bowled,
++                "overs": _overs(row.legal_balls_bowled or 0),
++                "target_runs": row.target_runs,
++            }
++            for row in innings_map.get(match.id, [])
++        ]
++
++        data.append({
++            "id": match.id,
++            "date": (
++                match.match_date.isoformat()
++                if match.match_date
++                else None
++            ),
++            "format": match.match_format,
++            "season": match.season,
++            "gender": match.gender,
++            "competition": competition.name if competition else None,
++            "venue": (
++                {
++                    "name": venue.name,
++                    "city": venue.city,
++                }
++                if venue
++                else None
++            ),
++            "innings": innings,
++            "winner": _team_summary(teams.get(match.winner_team_id)),
++            "outcome": match.outcome,
++        })
++
++    formats = [
++        value
++        for value in db.scalars(
++            select(Match.match_format).distinct().order_by(Match.match_format)
++        ).all()
++        if value
++    ]
++
++    seasons = [
++        value
++        for value in db.scalars(
++            select(Match.season).distinct().order_by(Match.season.desc())
++        ).all()
++        if value
++    ]
++
++    season_counts = [
++        {"season": season, "matches": count}
++        for season, count in db.execute(
++            select(Match.season, func.count(Match.id))
++            .where(Match.season.is_not(None))
++            .group_by(Match.season)
++            .order_by(Match.season)
++        ).all()
++    ]
++
++    return {
++        "status": "success",
++        "count": len(data),
++        "total": total,
++        "limit": limit,
++        "offset": offset,
++        "formats": formats,
++        "seasons": seasons,
++        "season_counts": season_counts,
++        "data": data,
++    }
++
++
++def _batting_card(db: Session, innings_id: int) -> list[dict]:
++    is_boundary = (
++        Delivery.source_data["non_boundary"]
++        .as_boolean()
++        .is_not(True)
++    )
++
++    rows = db.execute(
++        select(
++            Delivery.batter_id,
++            Player.full_name,
++            func.sum(Delivery.batter_runs).label("runs"),
++            func.sum(
++                case((Delivery.wides == 0, 1), else_=0)
++            ).label("balls"),
++            func.sum(
++                case(
++                    ((Delivery.batter_runs == 4) & is_boundary, 1),
++                    else_=0,
++                )
++            ).label("fours"),
++            func.sum(
++                case(
++                    ((Delivery.batter_runs == 6) & is_boundary, 1),
++                    else_=0,
++                )
++            ).label("sixes"),
++            func.min(Delivery.id).label("first_delivery"),
++        )
++        .join(Player, Player.id == Delivery.batter_id)
++        .where(Delivery.innings_id == innings_id)
++        .group_by(Delivery.batter_id, Player.full_name)
++        .order_by(func.min(Delivery.id))
++    ).all()
++
++    dismissal_rows = db.execute(
++        select(
++            DeliveryWicket.player_out_id,
++            DeliveryWicket.dismissal_kind,
++        )
++        .join(Delivery, DeliveryWicket.delivery_id == Delivery.id)
++        .where(Delivery.innings_id == innings_id)
++        .order_by(Delivery.id)
++    ).all()
++
++    dismissals: dict[int, str] = {}
++    for player_out_id, kind in dismissal_rows:
++        dismissals.setdefault(player_out_id, kind)
++
++    card = []
++    for row in rows:
++        runs = row.runs or 0
++        balls = row.balls or 0
++        card.append({
++            "player_id": row.batter_id,
++            "player_name": row.full_name,
++            "runs": runs,
++            "balls": balls,
++            "fours": row.fours or 0,
++            "sixes": row.sixes or 0,
++            "strike_rate": round(runs / balls * 100, 2) if balls else 0.0,
++            "dismissal": dismissals.get(row.batter_id),
++        })
++
++    return card
++
++
++def _bowling_card(db: Session, innings_id: int) -> list[dict]:
++    rows = db.execute(
++        select(
++            Delivery.bowler_id,
++            Player.full_name,
++            func.sum(
++                Delivery.batter_runs + Delivery.wides + Delivery.no_balls
++            ).label("runs_conceded"),
++            func.sum(
++                case((Delivery.is_legal_ball.is_(True), 1), else_=0)
++            ).label("legal_balls"),
++            func.sum(
++                case(
++                    (
++                        Delivery.is_legal_ball.is_(True)
++                        & (Delivery.total_runs == 0),
++                        1,
++                    ),
++                    else_=0,
++                )
++            ).label("dot_balls"),
++            func.min(Delivery.id).label("first_delivery"),
++        )
++        .join(Player, Player.id == Delivery.bowler_id)
++        .where(Delivery.innings_id == innings_id)
++        .group_by(Delivery.bowler_id, Player.full_name)
++        .order_by(func.min(Delivery.id))
++    ).all()
++
++    wicket_rows = db.execute(
++        select(
++            Delivery.bowler_id,
++            func.count(DeliveryWicket.id),
++        )
++        .join(DeliveryWicket, DeliveryWicket.delivery_id == Delivery.id)
++        .where(
++            Delivery.innings_id == innings_id,
++            DeliveryWicket.dismissal_kind.in_(
++                BOWLER_CREDITED_DISMISSALS
++            ),
++        )
++        .group_by(Delivery.bowler_id)
++    ).all()
++
++    wickets = {bowler_id: count for bowler_id, count in wicket_rows}
++
++    card = []
++    for row in rows:
++        legal_balls = row.legal_balls or 0
++        runs_conceded = row.runs_conceded or 0
++        card.append({
++            "player_id": row.bowler_id,
++            "player_name": row.full_name,
++            "legal_balls": legal_balls,
++            "overs": _overs(legal_balls),
++            "runs_conceded": runs_conceded,
++            "wickets": wickets.get(row.bowler_id, 0),
++            "economy_rate": (
++                round(runs_conceded * 6 / legal_balls, 2)
++                if legal_balls
++                else 0.0
++            ),
++            "dot_balls": row.dot_balls or 0,
++        })
++
++    return card
++
++
++@router.get("/{match_id}")
++def get_match(match_id: int, db: Session = Depends(get_db)):
++    match = db.get(Match, match_id)
++
++    if match is None:
++        raise HTTPException(status_code=404, detail="Match not found")
++
++    innings_rows = db.execute(
++        select(Innings)
++        .where(Innings.match_id == match.id)
++        .order_by(Innings.innings_number)
++    ).scalars().all()
++
++    team_ids = {row.batting_team_id for row in innings_rows}
++    for optional_id in (match.winner_team_id, match.toss_winner_team_id):
++        if optional_id:
++            team_ids.add(optional_id)
++
++    teams = _load_teams(db, team_ids)
++    venue, competition = _venue_and_competition(db, match)
++
++    wicket_counts = _wicket_counts(db, [row.id for row in innings_rows])
++
++    scorecards = []
++    for innings in innings_rows:
++        batting = _batting_card(db, innings.id)
++        bowling = _bowling_card(db, innings.id)
++
++        top_batter = None
++        if batting:
++            top_batter = sorted(
++                batting,
++                key=lambda batter: (
++                    -batter["runs"],
++                    batter["balls"],
++                    batter["player_id"],
++                ),
++            )[0]
++
++        top_bowler = None
++        if bowling:
++            top_bowler = sorted(
++                bowling,
++                key=lambda bowler: (
++                    -bowler["wickets"],
++                    bowler["runs_conceded"],
++                    -bowler["legal_balls"],
++                ),
++            )[0]
++
++        scorecards.append({
++            "number": innings.innings_number,
++            "team": _team_summary(teams.get(innings.batting_team_id)),
++            "runs": innings.runs_scored,
++            "wickets": wicket_counts.get(innings.id, 0),
++            "legal_balls": innings.legal_balls_bowled,
++            "overs": _overs(innings.legal_balls_bowled or 0),
++            "target_runs": innings.target_runs,
++            "is_completed": innings.is_completed,
++            "batting": batting,
++            "bowling": bowling,
++            "top_batter": top_batter,
++            "top_bowler": top_bowler,
++        })
++
++    return {
++        "status": "success",
++        "data": {
++            "id": match.id,
++            "date": (
++                match.match_date.isoformat() if match.match_date else None
++            ),
++            "format": match.match_format,
++            "season": match.season,
++            "gender": match.gender,
++            "competition": competition.name if competition else None,
++            "venue": (
++                {"name": venue.name, "city": venue.city}
++                if venue
++                else None
++            ),
++            "toss_winner": _team_summary(
++                teams.get(match.toss_winner_team_id)
++            ),
++            "toss_decision": match.toss_decision,
++            "winner": _team_summary(teams.get(match.winner_team_id)),
++            "outcome": match.outcome,
++            "innings": scorecards,
++        },
++    }
+diff --git a/backend/app/main.py b/backend/app/main.py
+index c0e9a6b..f5b0e1f 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -7,6 +7,9 @@ from app.api.v1.matchups import router as matchups_router
+ 
+ from app.api.v1.teams import router as teams_router
+ 
++from app.api.v1.matches import router as matches_router
++from app.api.v1.dashboard import router as dashboard_router
++
+ app = FastAPI(
+     title="CricIQ API",
+     description="Cricket Intelligence and Analytics Platform",
+@@ -17,6 +20,8 @@ app = FastAPI(
+ app.include_router(players_router, prefix="/api/v1")
+ app.include_router(matchups_router, prefix="/api/v1")
+ app.include_router(teams_router, prefix="/api/v1")
++app.include_router(matches_router, prefix="/api/v1")
++app.include_router(dashboard_router, prefix="/api/v1")
+ 
+ # CORS configuration
+ app.add_middleware(
+@@ -43,16 +48,3 @@ def health_check():
+         "status": "healthy",
+         "service": "CricIQ Backend"
+     }
+-
+-
+-@app.get("/api/v1/dashboard")
+-def dashboard():
+-    return {
+-        "status": "success",
+-        "data": {
+-            "matches_analysed": 2450,
+-            "players_tracked": 1280,
+-            "teams_covered": 42,
+-            "deliveries_analysed": 1800000
+-        }
+-    }
+diff --git a/frontend/app/matches/[matchId]/page.tsx b/frontend/app/matches/[matchId]/page.tsx
+new file mode 100644
+index 0000000..5c57c41
+--- /dev/null
++++ b/frontend/app/matches/[matchId]/page.tsx
+@@ -0,0 +1,408 @@
++"use client";
++
++import { Suspense, useEffect, useState } from "react";
++import Link from "next/link";
++import { useParams } from "next/navigation";
++
++import {
++  getMatch,
++  type MatchDetail,
++  type MatchInningsDetail,
++} from "@/lib/api";
++
++function formatDate(value: string | null) {
++  if (!value) return "Date unknown";
++  const date = new Date(`${value}T00:00:00`);
++  if (Number.isNaN(date.getTime())) return value;
++  return date.toLocaleDateString("en-IN", {
++    day: "numeric",
++    month: "short",
++    year: "numeric",
++  });
++}
++
++function teamName(innings: MatchInningsDetail) {
++  return innings.team?.short_name ?? innings.team?.name ?? "Unknown";
++}
++
++function resultLabel(match: MatchDetail) {
++  if (!match.winner) return "No result recorded";
++
++  if (match.innings.length === 2) {
++    const [first, second] = match.innings;
++    const wonBattingSecond = second.team?.id === match.winner.id;
++
++    if (wonBattingSecond) {
++      const wicketsInHand = 10 - second.wickets;
++      if (wicketsInHand > 0) {
++        return `${match.winner.name} won by ${wicketsInHand} wicket${
++          wicketsInHand === 1 ? "" : "s"
++        }`;
++      }
++      return `${match.winner.name} won`;
++    }
++
++    if (first.team?.id === match.winner.id) {
++      const margin = first.runs - second.runs;
++      if (margin > 0) {
++        return `${match.winner.name} won by ${margin} run${
++          margin === 1 ? "" : "s"
++        }`;
++      }
++    }
++  }
++
++  return `${match.winner.name} won`;
++}
++
++function InningsCard({ innings }: { innings: MatchInningsDetail }) {
++  return (
++    <section className="rounded-2xl border border-white/10 bg-[#111827] p-5 md:p-6">
++      <div className="flex flex-wrap items-baseline justify-between gap-3 border-b border-white/[0.06] pb-4">
++        <div>
++          <h2 className="text-xl font-bold">
++            {innings.team?.name ?? "Unknown team"}
++          </h2>
++          <p className="mt-1 text-xs uppercase tracking-wider text-slate-500">
++            Innings {innings.number}
++            {innings.target_runs ? ` · Target ${innings.target_runs}` : ""}
++          </p>
++        </div>
++
++        <p className="text-2xl font-bold tabular-nums">
++          {innings.runs}/{innings.wickets}
++          <span className="ml-2 text-sm font-normal text-slate-500">
++            ({innings.overs} ov)
++          </span>
++        </p>
++      </div>
++
++      {innings.batting.length === 0 && innings.bowling.length === 0 ? (
++        <p className="py-8 text-center text-sm text-slate-500">
++          No ball-by-ball data stored for this innings.
++        </p>
++      ) : (
++        <>
++          <div className="mt-4 flex flex-wrap gap-3">
++            {innings.top_batter && (
++              <div className="rounded-xl border border-cyan-400/20 bg-cyan-400/[0.07] px-4 py-3">
++                <p className="text-[10px] uppercase tracking-wider text-cyan-300">
++                  Top scorer
++                </p>
++                <p className="mt-1 text-sm font-semibold text-white">
++                  {innings.top_batter.player_name}
++                </p>
++                <p className="text-xs text-slate-400 tabular-nums">
++                  {innings.top_batter.runs} ({innings.top_batter.balls}) · SR{" "}
++                  {innings.top_batter.strike_rate}
++                </p>
++              </div>
++            )}
++
++            {innings.top_bowler && (
++              <div className="rounded-xl border border-emerald-400/20 bg-emerald-400/[0.07] px-4 py-3">
++                <p className="text-[10px] uppercase tracking-wider text-emerald-300">
++                  Top bowler
++                </p>
++                <p className="mt-1 text-sm font-semibold text-white">
++                  {innings.top_bowler.player_name}
++                </p>
++                <p className="text-xs text-slate-400 tabular-nums">
++                  {innings.top_bowler.wickets}/{innings.top_bowler.runs_conceded}{" "}
++                  · {innings.top_bowler.overs} ov · Econ{" "}
++                  {innings.top_bowler.economy_rate}
++                </p>
++              </div>
++            )}
++          </div>
++
++          <div className="mt-6 space-y-3 md:hidden">
++            <p className="text-[10px] uppercase tracking-wider text-slate-500">
++              Batting
++            </p>
++
++            {innings.batting.map((batter) => (
++              <div
++                key={batter.player_id}
++                className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2"
++              >
++                <div className="flex items-baseline justify-between gap-3">
++                  <p className="text-sm font-medium text-white">
++                    {batter.player_name}
++                  </p>
++                  <p className="shrink-0 text-sm font-semibold tabular-nums text-white">
++                    {batter.runs}
++                    <span className="ml-1 text-xs font-normal text-slate-500">
++                      ({batter.balls})
++                    </span>
++                  </p>
++                </div>
++                <p className="mt-1 text-[11px] text-slate-500">
++                  {batter.dismissal ?? "not out"} · 4s {batter.fours} · 6s{" "}
++                  {batter.sixes} · SR {batter.strike_rate}
++                </p>
++              </div>
++            ))}
++          </div>
++
++          <div className="mt-6 hidden overflow-x-auto md:block">
++            <table className="w-full min-w-[640px] text-left text-sm">
++              <thead>
++                <tr className="border-b border-white/[0.07] text-xs text-slate-500">
++                  <th className="pb-3 font-medium">BATTER</th>
++                  <th className="w-[38%] pb-3 font-medium">DISMISSAL</th>
++                  <th className="whitespace-nowrap pb-3 text-right font-medium">R</th>
++                  <th className="whitespace-nowrap pb-3 text-right font-medium">B</th>
++                  <th className="whitespace-nowrap pb-3 text-right font-medium">4s</th>
++                  <th className="whitespace-nowrap pb-3 text-right font-medium">6s</th>
++                  <th className="whitespace-nowrap pb-3 text-right font-medium">SR</th>
++                </tr>
++              </thead>
++
++              <tbody>
++                {innings.batting.map((batter) => (
++                  <tr
++                    key={batter.player_id}
++                    className="border-b border-white/[0.04] last:border-0"
++                  >
++                    <td className="py-3 font-medium text-white">
++                      {batter.player_name}
++                    </td>
++                    <td className="py-3 text-xs text-slate-500">
++                      {batter.dismissal ?? "not out"}
++                    </td>
++                    <td className="whitespace-nowrap py-3 text-right font-semibold tabular-nums">
++                      {batter.runs}
++                    </td>
++                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-slate-400">
++                      {batter.balls}
++                    </td>
++                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-slate-400">
++                      {batter.fours}
++                    </td>
++                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-slate-400">
++                      {batter.sixes}
++                    </td>
++                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-slate-400">
++                      {batter.strike_rate}
++                    </td>
++                  </tr>
++                ))}
++              </tbody>
++            </table>
++          </div>
++
++          <div className="mt-8 space-y-3 md:hidden">
++            <p className="text-[10px] uppercase tracking-wider text-slate-500">
++              Bowling
++            </p>
++
++            {innings.bowling.map((bowler) => (
++              <div
++                key={bowler.player_id}
++                className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2"
++              >
++                <div className="flex items-baseline justify-between gap-3">
++                  <p className="text-sm font-medium text-white">
++                    {bowler.player_name}
++                  </p>
++                  <p className="shrink-0 text-sm font-semibold tabular-nums text-white">
++                    {bowler.wickets}/{bowler.runs_conceded}
++                    <span className="ml-1 text-xs font-normal text-slate-500">
++                      ({bowler.overs} ov)
++                    </span>
++                  </p>
++                </div>
++                <p className="mt-1 text-[11px] text-slate-500">
++                  Econ {bowler.economy_rate} · {bowler.dot_balls} dots
++                </p>
++              </div>
++            ))}
++          </div>
++
++          <div className="mt-8 hidden overflow-x-auto md:block">
++            <table className="w-full min-w-[560px] text-left text-sm">
++              <thead>
++                <tr className="border-b border-white/[0.07] text-xs text-slate-500">
++                  <th className="pb-3 font-medium">BOWLER</th>
++                  <th className="whitespace-nowrap pb-3 text-right font-medium">O</th>
++                  <th className="whitespace-nowrap pb-3 text-right font-medium">R</th>
++                  <th className="whitespace-nowrap pb-3 text-right font-medium">W</th>
++                  <th className="whitespace-nowrap pb-3 text-right font-medium">ECON</th>
++                  <th className="whitespace-nowrap pb-3 text-right font-medium">DOTS</th>
++                </tr>
++              </thead>
++
++              <tbody>
++                {innings.bowling.map((bowler) => (
++                  <tr
++                    key={bowler.player_id}
++                    className="border-b border-white/[0.04] last:border-0"
++                  >
++                    <td className="py-3 font-medium text-white">
++                      {bowler.player_name}
++                    </td>
++                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-slate-400">
++                      {bowler.overs}
++                    </td>
++                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-slate-400">
++                      {bowler.runs_conceded}
++                    </td>
++                    <td className="whitespace-nowrap py-3 text-right font-semibold tabular-nums">
++                      {bowler.wickets}
++                    </td>
++                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-slate-400">
++                      {bowler.economy_rate}
++                    </td>
++                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-slate-400">
++                      {bowler.dot_balls}
++                    </td>
++                  </tr>
++                ))}
++              </tbody>
++            </table>
++          </div>
++
++          <p className="mt-4 text-[11px] text-slate-600">
++            Balls faced exclude wides. Runs conceded are batter runs plus wides
++            and no-balls. Retired hurt is not counted as a wicket.
++          </p>
++        </>
++      )}
++    </section>
++  );
++}
++
++function MatchView() {
++  const params = useParams<{ matchId: string }>();
++  const matchId = Number(params.matchId);
++
++  const [match, setMatch] = useState<MatchDetail | null>(null);
++  const [fetchError, setFetchError] = useState("");
++  const [loading, setLoading] = useState(true);
++
++  const validId = Number.isFinite(matchId);
++  const error = validId ? fetchError : "That match id is not a number.";
++
++  useEffect(() => {
++    if (!validId) return;
++
++    let cancelled = false;
++
++    getMatch(matchId)
++      .then((data) => {
++        if (!cancelled) {
++          setMatch(data);
++          setFetchError("");
++        }
++      })
++      .catch(() => {
++        if (!cancelled) {
++          setFetchError(
++            "Unable to load this match. It may not exist, or the backend may be down."
++          );
++        }
++      })
++      .finally(() => {
++        if (!cancelled) setLoading(false);
++      });
++
++    return () => {
++      cancelled = true;
++    };
++  }, [matchId, validId]);
++
++  const first = match?.innings[0];
++  const second = match?.innings[1];
++
++  return (
++    <main className="min-h-screen bg-[#080d18] text-white">
++      <div className="mx-auto max-w-6xl px-5 py-10">
++        <Link href="/matches" className="text-sm text-slate-400 hover:text-white">
++          ← All matches
++        </Link>
++
++        {error && (
++          <div className="mt-6 rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-300">
++            {error}
++          </div>
++        )}
++
++        {loading && (
++          <div className="mt-6 rounded-2xl border border-white/10 bg-[#111827] p-12 text-center text-slate-400">
++            Loading match...
++          </div>
++        )}
++
++        {match && (
++          <>
++            <header className="mt-6 rounded-2xl border border-white/10 bg-[#111827] p-6">
++              <p className="text-xs uppercase tracking-[0.25em] text-cyan-400">
++                {[match.competition, match.format, match.season]
++                  .filter(Boolean)
++                  .join(" · ")}
++              </p>
++
++              <h1 className="mt-3 text-3xl font-bold tracking-tight md:text-4xl">
++                {first ? teamName(first) : "Match"}
++                {second ? ` vs ${teamName(second)}` : ""}
++              </h1>
++
++              <p className="mt-2 text-sm text-slate-400">
++                {formatDate(match.date)}
++                {match.venue
++                  ? ` · ${match.venue.name}${
++                      match.venue.city ? `, ${match.venue.city}` : ""
++                    }`
++                  : ""}
++              </p>
++
++              <div className="mt-5 flex flex-wrap items-center gap-3">
++                <span className="rounded-xl border border-emerald-400/20 bg-emerald-400/[0.07] px-4 py-2 text-sm text-emerald-300">
++                  {resultLabel(match)}
++                </span>
++
++                {match.toss_winner && (
++                  <span className="rounded-xl border border-white/10 px-4 py-2 text-xs text-slate-400">
++                    Toss: {match.toss_winner.name}
++                    {match.toss_decision
++                      ? `, chose to ${match.toss_decision}`
++                      : ""}
++                  </span>
++                )}
++              </div>
++            </header>
++
++            <div className="mt-6 space-y-6">
++              {match.innings.map((innings) => (
++                <InningsCard key={innings.number} innings={innings} />
++              ))}
++            </div>
++
++            {match.innings.length === 0 && (
++              <div className="mt-6 rounded-2xl border border-white/10 bg-[#111827] p-12 text-center text-slate-400">
++                No innings stored for this match yet.
++              </div>
++            )}
++          </>
++        )}
++      </div>
++    </main>
++  );
++}
++
++export default function MatchPage() {
++  return (
++    <Suspense
++      fallback={
++        <main className="min-h-screen bg-[#080d18] px-5 py-12 text-white">
++          <div className="mx-auto max-w-6xl">
++            <p className="animate-pulse text-slate-400">Loading match...</p>
++          </div>
++        </main>
++      }
++    >
++      <MatchView />
++    </Suspense>
++  );
++}
+diff --git a/frontend/app/matches/page.tsx b/frontend/app/matches/page.tsx
+new file mode 100644
+index 0000000..6a4336d
+--- /dev/null
++++ b/frontend/app/matches/page.tsx
+@@ -0,0 +1,301 @@
++"use client";
++
++import { useEffect, useState } from "react";
++import Link from "next/link";
++
++import { getMatches, type MatchListItem } from "@/lib/api";
++
++const PAGE_SIZE = 20;
++
++function formatDate(value: string | null) {
++  if (!value) return "Date unknown";
++  const date = new Date(`${value}T00:00:00`);
++  if (Number.isNaN(date.getTime())) return value;
++  return date.toLocaleDateString("en-IN", {
++    day: "numeric",
++    month: "short",
++    year: "numeric",
++  });
++}
++
++function resultLabel(match: MatchListItem) {
++  if (!match.winner) return "No result recorded";
++
++  // With two innings the margin can be worked out from the totals we store:
++  // a successful chase is won by the wickets left, otherwise by the run gap.
++  if (match.innings.length === 2) {
++    const [first, second] = match.innings;
++    const wonBattingSecond = second.team?.id === match.winner.id;
++
++    if (wonBattingSecond) {
++      const wicketsInHand = 10 - second.wickets;
++      if (wicketsInHand > 0) {
++        return `${match.winner.name} won by ${wicketsInHand} wicket${
++          wicketsInHand === 1 ? "" : "s"
++        }`;
++      }
++      return `${match.winner.name} won`;
++    }
++
++    if (first.team?.id === match.winner.id) {
++      const margin = first.runs - second.runs;
++      if (margin > 0) {
++        return `${match.winner.name} won by ${margin} run${
++          margin === 1 ? "" : "s"
++        }`;
++      }
++    }
++  }
++
++  return `${match.winner.name} won`;
++}
++
++function MatchRow({ match }: { match: MatchListItem }) {
++  const details = [match.competition, match.venue?.name, match.venue?.city]
++    .filter(Boolean)
++    .join(" · ");
++
++  return (
++    <Link
++      href={`/matches/${match.id}`}
++      className="block rounded-2xl border border-white/10 bg-[#111827] p-5 transition hover:border-cyan-400/40 hover:bg-[#132033]"
++    >
++      <div className="flex flex-wrap items-start justify-between gap-5">
++        <div className="min-w-0">
++          <p className="text-xs uppercase tracking-wider text-slate-500">
++            {formatDate(match.date)}
++            {match.format ? ` · ${match.format}` : ""}
++          </p>
++          {details && (
++            <p className="mt-1 truncate text-xs text-slate-600">{details}</p>
++          )}
++        </div>
++
++        <div className="flex min-w-[220px] flex-col gap-1">
++          {match.innings.length === 0 && (
++            <p className="text-xs text-slate-500">
++              No innings stored for this match
++            </p>
++          )}
++
++          {match.innings.map((innings) => (
++            <div
++              key={innings.number}
++              className="flex items-baseline justify-between gap-4 text-sm"
++            >
++              <span className="truncate text-slate-200">
++                {innings.team?.short_name ?? innings.team?.name ?? "Unknown"}
++              </span>
++              <span className="shrink-0 tabular-nums">
++                <span className="font-semibold text-white">
++                  {innings.runs}/{innings.wickets}
++                </span>
++                <span className="ml-2 text-xs text-slate-500">
++                  ({innings.overs})
++                </span>
++              </span>
++            </div>
++          ))}
++        </div>
++      </div>
++
++      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-3">
++        <span className="text-xs text-emerald-400">{resultLabel(match)}</span>
++        <span className="text-xs text-cyan-400">Open match →</span>
++      </div>
++    </Link>
++  );
++}
++
++export default function MatchesPage() {
++  const [matches, setMatches] = useState<MatchListItem[]>([]);
++  const [total, setTotal] = useState(0);
++  const [formats, setFormats] = useState<string[]>([]);
++  const [seasons, setSeasons] = useState<string[]>([]);
++  const [matchFormat, setMatchFormat] = useState("");
++  const [season, setSeason] = useState("");
++  const [loading, setLoading] = useState(true);
++  const [loadingMore, setLoadingMore] = useState(false);
++  const [error, setError] = useState("");
++
++  useEffect(() => {
++    let cancelled = false;
++
++    getMatches({
++      matchFormat: matchFormat || undefined,
++      season: season || undefined,
++      limit: PAGE_SIZE,
++      offset: 0,
++    })
++      .then((data) => {
++        if (cancelled) return;
++        setMatches(data.matches);
++        setTotal(data.total);
++        setFormats(data.formats);
++        setSeasons(data.seasons);
++        setError("");
++      })
++      .catch(() => {
++        if (!cancelled) {
++          setError(
++            "Unable to load matches. Check that the backend is running."
++          );
++        }
++      })
++      .finally(() => {
++        if (!cancelled) setLoading(false);
++      });
++
++    return () => {
++      cancelled = true;
++    };
++  }, [matchFormat, season]);
++
++  async function loadMore() {
++    setLoadingMore(true);
++    setError("");
++
++    try {
++      const data = await getMatches({
++        matchFormat: matchFormat || undefined,
++        season: season || undefined,
++        limit: PAGE_SIZE,
++        offset: matches.length,
++      });
++      setMatches((current) => [...current, ...data.matches]);
++      setTotal(data.total);
++    } catch {
++      setError("Unable to load more matches.");
++    } finally {
++      setLoadingMore(false);
++    }
++  }
++
++  const filtered = Boolean(matchFormat || season);
++
++  return (
++    <main className="min-h-screen bg-[#080d18] text-white">
++      <div className="mx-auto max-w-7xl px-5 py-10">
++        <div className="mb-8">
++          <Link href="/" className="text-sm text-slate-400 hover:text-white">
++            ← Back to Dashboard
++          </Link>
++
++          <div className="mt-6 flex flex-col justify-between gap-4 md:flex-row md:items-end">
++            <div>
++              <p className="text-sm font-semibold uppercase tracking-[0.25em] text-cyan-400">
++                CricIQ Analytics
++              </p>
++              <h1 className="mt-2 text-4xl font-bold tracking-tight md:text-5xl">
++                Matches
++              </h1>
++              <p className="mt-3 text-slate-400">
++                Every match in the database, newest first. Open one for the
++                full scorecard.
++              </p>
++            </div>
++
++            <div className="rounded-xl border border-cyan-400/20 bg-cyan-400/10 px-4 py-3">
++              <p className="text-xs uppercase tracking-wider text-cyan-300">
++                Matches found
++              </p>
++              <p className="mt-1 text-lg font-bold tabular-nums">
++                {loading ? "…" : total}
++              </p>
++            </div>
++          </div>
++        </div>
++
++        {error && (
++          <div className="mb-6 rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-300">
++            {error}
++          </div>
++        )}
++
++        <section className="mb-6 flex flex-wrap items-center gap-3">
++          <label className="flex items-center gap-2 text-xs uppercase tracking-wider text-slate-500">
++            Format
++            <select
++              value={matchFormat}
++              onChange={(event) => setMatchFormat(event.target.value)}
++              className="rounded-xl border border-white/10 bg-[#111827] px-3 py-2 text-sm normal-case tracking-normal text-white outline-none focus:border-cyan-400"
++            >
++              <option value="">All formats</option>
++              {formats.map((value) => (
++                <option key={value} value={value}>
++                  {value}
++                </option>
++              ))}
++            </select>
++          </label>
++
++          <label className="flex items-center gap-2 text-xs uppercase tracking-wider text-slate-500">
++            Season
++            <select
++              value={season}
++              onChange={(event) => setSeason(event.target.value)}
++              className="rounded-xl border border-white/10 bg-[#111827] px-3 py-2 text-sm normal-case tracking-normal text-white outline-none focus:border-cyan-400"
++            >
++              <option value="">All seasons</option>
++              {seasons.map((value) => (
++                <option key={value} value={value}>
++                  {value}
++                </option>
++              ))}
++            </select>
++          </label>
++
++          {filtered && (
++            <button
++              type="button"
++              onClick={() => {
++                setMatchFormat("");
++                setSeason("");
++              }}
++              className="rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-400 transition hover:border-cyan-400/40 hover:text-white"
++            >
++              Clear filters
++            </button>
++          )}
++        </section>
++
++        {loading ? (
++          <div className="rounded-2xl border border-white/10 bg-[#111827] p-12 text-center text-slate-400">
++            Loading matches...
++          </div>
++        ) : matches.length === 0 ? (
++          <div className="rounded-2xl border border-white/10 bg-[#111827] p-12 text-center text-slate-400">
++            {filtered
++              ? "No matches for that filter."
++              : "No matches stored yet. Run the Cricsheet import first."}
++          </div>
++        ) : (
++          <>
++            <div className="space-y-3">
++              {matches.map((match) => (
++                <MatchRow key={match.id} match={match} />
++              ))}
++            </div>
++
++            <div className="mt-6 flex items-center justify-between gap-4">
++              <p className="text-xs text-slate-500">
++                Showing {matches.length} of {total}
++              </p>
++
++              {matches.length < total && (
++                <button
++                  type="button"
++                  onClick={loadMore}
++                  disabled={loadingMore}
++                  className="rounded-xl border border-cyan-400/30 bg-cyan-400/10 px-4 py-2 text-sm font-medium text-cyan-300 transition hover:bg-cyan-400/20 disabled:opacity-50"
++                >
++                  {loadingMore ? "Loading..." : "Load more"}
++                </button>
++              )}
++            </div>
++          </>
++        )}
++      </div>
++    </main>
++  );
++}
+diff --git a/frontend/app/page.tsx b/frontend/app/page.tsx
+index b63b8bb..5189e0d 100644
+--- a/frontend/app/page.tsx
++++ b/frontend/app/page.tsx
+@@ -6,9 +6,12 @@ import Link from "next/link";
+ 
+ import {
+   getDashboardStats,
++  getMatches,
+   searchPlayers,
+   type DashboardStats,
++  type MatchListItem,
+   type PlayerSearchResult,
++  type SeasonCount,
+ } from "@/lib/api";
+ 
+ const stats = [
+@@ -18,40 +21,14 @@ const stats = [
+   { label: "Deliveries Analysed", key: "deliveries_analysed", icon: "📊" },
+ ] as const;
+ 
+-const matches = [
+-  {
+-    teams: "India vs Australia",
+-    format: "ODI · 2nd Match",
+-    score: "287/6",
+-    opponent: "284/10",
+-    result: "India won by 3 runs",
+-    status: "Completed",
+-  },
+-  {
+-    teams: "England vs South Africa",
+-    format: "T20I · 1st Match",
+-    score: "192/5",
+-    opponent: "184/8",
+-    result: "England won by 8 wickets",
+-    status: "Completed",
+-  },
+-  {
+-    teams: "Mumbai vs Chennai",
+-    format: "IPL · League Match",
+-    score: "176/4",
+-    opponent: "178/6",
+-    result: "Chennai won by 4 wickets",
+-    status: "Completed",
+-  },
+-];
+-
+ const navItems = [
+-  { icon: "◫", label: "Overview", active: true },
+-  { icon: "🏏", label: "Matches" },
+-  { icon: "♙", label: "Players" },
+-  { icon: "♜", label: "Teams" },
+-  { icon: "⇄", label: "Comparisons" },
+-  { icon: "◈", label: "Analytics" },
++  { icon: "◫", label: "Overview", href: "/", active: true },
++  { icon: "🏏", label: "Matches", href: "/matches" },
++  { icon: "♙", label: "Players", href: "/#player-search" },
++  { icon: "♜", label: "Teams", href: "/teams" },
++  { icon: "⇄", label: "Comparisons", href: "/compare" },
++  { icon: "◈", label: "Matchups", href: "/matchups" },
++  { icon: "📈", label: "Shot analysis", href: "/shot-analysis" },
+ ];
+ 
+ function SectionTitle({
+@@ -83,6 +60,13 @@ function Dashboard() {
+   const [playerSearchLoading, setPlayerSearchLoading] = useState(false);
+   const [playerSearchError, setPlayerSearchError] = useState("");
+ 
++  const [recentMatches, setRecentMatches] = useState<MatchListItem[]>([]);
++  const [matchesTotal, setMatchesTotal] = useState(0);
++  const [seasonCounts, setSeasonCounts] = useState<SeasonCount[]>([]);
++  const [formats, setFormats] = useState<string[]>([]);
++  const [seasons, setSeasons] = useState<string[]>([]);
++  const [matchesError, setMatchesError] = useState("");
++
+   // Fetch dashboard statistics
+   useEffect(() => {
+     getDashboardStats()
+@@ -90,6 +74,20 @@ function Dashboard() {
+       .catch((error) => setApiError(error.message));
+   }, []);
+ 
++  // Recent matches, the season split and the coverage panel all come from
++  // one call, so the dashboard only states what the database actually holds.
++  useEffect(() => {
++    getMatches({ limit: 5 })
++      .then((data) => {
++        setRecentMatches(data.matches);
++        setMatchesTotal(data.total);
++        setSeasonCounts(data.seasonCounts);
++        setFormats(data.formats);
++        setSeasons(data.seasons);
++      })
++      .catch((error) => setMatchesError(error.message));
++  }, []);
++
+   // Search players through the CricIQ API
+   useEffect(() => {
+     const query = playerQuery.trim();
+@@ -162,9 +160,9 @@ function Dashboard() {
+ 
+           <nav className="space-y-2">
+             {navItems.map((item) => (
+-              <a
++              <Link
+                 key={item.label}
+-                href="#"
++                href={item.href}
+                 className={`flex items-center gap-3 rounded-xl px-4 py-3 text-sm transition ${
+                   item.active
+                     ? "border border-blue-500/20 bg-blue-600/15 font-medium text-blue-400"
+@@ -177,7 +175,7 @@ function Dashboard() {
+                 {item.active && (
+                   <span className="ml-auto h-1.5 w-1.5 rounded-full bg-blue-400" />
+                 )}
+-              </a>
++              </Link>
+             ))}
+           </nav>
+ 
+@@ -251,8 +249,8 @@ function Dashboard() {
+                 </p>
+               </div>
+ 
+-              <div className="rounded-lg border border-amber-500/20 bg-amber-500/[0.07] px-3 py-2 text-xs text-amber-300">
+-                DEMO DATA · NOT LIVE
++              <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/[0.07] px-3 py-2 text-xs text-emerald-300">
++                HISTORICAL DATA · CRICSHEET
+               </div>
+             </section>
+ 
+@@ -295,155 +293,104 @@ function Dashboard() {
+               <div className="rounded-2xl border border-white/[0.07] bg-[#101a2c] p-5 xl:col-span-2">
+                 <div className="flex flex-wrap items-center justify-between gap-3">
+                   <SectionTitle
+-                    title="Batting Performance"
+-                    subtitle="Illustrative scoring trends across sample matches"
++                    title="Matches by season"
++                    subtitle="Counted from the matches table"
+                   />
+                   <span className="rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-400">
+-                    Sample season
++                    {matchesTotal.toLocaleString("en-IN")} matches
+                   </span>
+                 </div>
+ 
+-                <div className="mt-7">
+-                  <div className="mb-3 flex justify-between text-xs text-slate-500">
+-                    <span>Average runs per match</span>
+-                    <span className="text-blue-400">Sample trend</span>
+-                  </div>
+-
+-                  <div className="relative h-52 w-full">
+-                    <div className="absolute inset-0 flex flex-col justify-between">
+-                      {[300, 225, 150, 75, 0].map((n) => (
++                {seasonCounts.length === 0 ? (
++                  <p className="mt-10 text-sm text-slate-500">
++                    No seasons stored yet.
++                  </p>
++                ) : (
++                  <div className="mt-7 flex h-52 items-end gap-2">
++                    {seasonCounts.map((row) => {
++                      const peak = Math.max(
++                        ...seasonCounts.map((item) => item.matches),
++                        1
++                      );
++                      const height = Math.max(
++                        4,
++                        Math.round((row.matches / peak) * 140)
++                      );
++
++                      return (
+                         <div
+-                          key={n}
+-                          className="flex items-center gap-3"
++                          key={row.season}
++                          className="flex h-full flex-1 flex-col items-center justify-end gap-2"
+                         >
+-                          <span className="w-7 text-right text-[10px] text-slate-600">
+-                            {n}
++                          <span className="text-[10px] tabular-nums text-slate-400">
++                            {row.matches}
+                           </span>
+-                          <div className="h-px flex-1 border-t border-dashed border-white/[0.07]" />
+-                        </div>
+-                      ))}
+-                    </div>
+-
+-                    <svg
+-                      viewBox="0 0 600 190"
+-                      preserveAspectRatio="none"
+-                      className="absolute inset-0 h-full w-full overflow-visible"
+-                    >
+-                      <defs>
+-                        <linearGradient
+-                          id="chartFill"
+-                          x1="0"
+-                          x2="0"
+-                          y1="0"
+-                          y2="1"
+-                        >
+-                          <stop
+-                            offset="0%"
+-                            stopColor="#3b82f6"
+-                            stopOpacity=".28"
++                          <div
++                            className="w-full rounded-t-md bg-blue-500/70"
++                            style={{ height }}
+                           />
+-                          <stop
+-                            offset="100%"
+-                            stopColor="#3b82f6"
+-                            stopOpacity="0"
+-                          />
+-                        </linearGradient>
+-                      </defs>
+-
+-                      <path
+-                        d="M0 135 C45 120 55 110 100 118 S160 90 200 100 S270 60 300 82 S360 45 400 62 S465 30 500 52 S560 22 600 30 L600 190 L0 190 Z"
+-                        fill="url(#chartFill)"
+-                      />
+-
+-                      <path
+-                        d="M0 135 C45 120 55 110 100 118 S160 90 200 100 S270 60 300 82 S360 45 400 62 S465 30 500 52 S560 22 600 30"
+-                        fill="none"
+-                        stroke="#60a5fa"
+-                        strokeWidth="3"
+-                        vectorEffect="non-scaling-stroke"
+-                      />
+-                    </svg>
+-                  </div>
+-
+-                  <div className="ml-10 mt-3 flex justify-between text-[10px] text-slate-500">
+-                    {[
+-                      "Match 1",
+-                      "Match 2",
+-                      "Match 3",
+-                      "Match 4",
+-                      "Match 5",
+-                      "Match 6",
+-                    ].map((x) => (
+-                      <span key={x}>{x}</span>
+-                    ))}
++                          <span className="text-[10px] text-slate-500">
++                            {row.season}
++                          </span>
++                        </div>
++                      );
++                    })}
+                   </div>
+-                </div>
++                )}
+               </div>
+ 
+               <div className="rounded-2xl border border-white/[0.07] bg-[#101a2c] p-5">
+                 <SectionTitle
+-                  title="Performance Snapshot"
+-                  subtitle="Illustrative team distribution"
++                  title="Dataset coverage"
++                  subtitle="What is actually stored"
+                 />
+ 
+-                <div className="mt-8 flex justify-center">
+-                  <div
+-                    className="relative flex h-40 w-40 items-center justify-center rounded-full"
+-                    style={{
+-                      background:
+-                        "conic-gradient(#3b82f6 0% 42%, #10b981 42% 72%, #8b5cf6 72% 88%, #334155 88% 100%)",
+-                    }}
+-                  >
+-                    <div className="flex h-28 w-28 flex-col items-center justify-center rounded-full bg-[#101a2c]">
+-                      <span className="text-3xl font-bold text-white">
+-                        100%
+-                      </span>
+-                      <span className="text-[10px] text-slate-500">
+-                        Sample split
+-                      </span>
+-                    </div>
+-                  </div>
+-                </div>
+-
+-                <div className="mt-7 space-y-3">
++                <dl className="mt-6 space-y-4">
+                   {[
+                     {
+-                      label: "International",
+-                      value: "42%",
+-                      color: "bg-blue-500",
++                      label: "Formats",
++                      value: formats.length ? formats.join(" · ") : "—",
+                     },
+                     {
+-                      label: "Domestic",
+-                      value: "30%",
+-                      color: "bg-emerald-500",
++                      label: "Seasons",
++                      value: seasons.length ? seasons.join(", ") : "—",
+                     },
+                     {
+-                      label: "Franchise",
+-                      value: "16%",
+-                      color: "bg-violet-500",
++                      label: "Matches",
++                      value: matchesTotal.toLocaleString("en-IN"),
+                     },
+                     {
+-                      label: "Other",
+-                      value: "12%",
+-                      color: "bg-slate-600",
++                      label: "Teams",
++                      value: dashboardData
++                        ? dashboardData.teams_covered.toLocaleString("en-IN")
++                        : "…",
+                     },
+-                  ].map((item) => (
++                    {
++                      label: "Players",
++                      value: dashboardData
++                        ? dashboardData.players_tracked.toLocaleString("en-IN")
++                        : "…",
++                    },
++                    {
++                      label: "Deliveries",
++                      value: dashboardData
++                        ? dashboardData.deliveries_analysed.toLocaleString("en-IN")
++                        : "…",
++                    },
++                  ].map((row) => (
+                     <div
+-                      key={item.label}
+-                      className="flex items-center justify-between text-xs"
++                      key={row.label}
++                      className="flex items-baseline justify-between gap-3 border-b border-white/[0.05] pb-3 last:border-0 last:pb-0"
+                     >
+-                      <span className="flex items-center gap-2 text-slate-400">
+-                        <span
+-                          className={`h-2 w-2 rounded-full ${item.color}`}
+-                        />
+-                        {item.label}
+-                      </span>
+-                      <span className="font-medium text-white">
+-                        {item.value}
+-                      </span>
++                      <dt className="text-xs uppercase tracking-wider text-slate-500">
++                        {row.label}
++                      </dt>
++                      <dd className="text-right text-sm font-medium text-white">
++                        {row.value}
++                      </dd>
+                     </div>
+                   ))}
+-                </div>
++                </dl>
+               </div>
+             </section>
+ 
+@@ -452,39 +399,73 @@ function Dashboard() {
+               <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+                 <SectionTitle
+                   title="Recent Matches"
+-                  subtitle="Sample match results for dashboard development"
++                  subtitle="Newest matches in the database"
+                 />
+-                <button className="text-xs font-medium text-blue-400">
++                <Link
++                  href="/matches"
++                  className="text-xs font-medium text-blue-400 hover:text-blue-300"
++                >
+                   View all →
+-                </button>
++                </Link>
+               </div>
+ 
+               <div className="space-y-3">
+-                {matches.map((match) => (
+-                  <div
+-                    key={match.teams}
+-                    className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-white/[0.05] bg-white/[0.02] p-4"
+-                  >
+-                    <div className="min-w-0">
+-                      <p className="text-sm font-semibold text-white">
+-                        {match.teams}
+-                      </p>
+-                      <p className="mt-1 text-xs text-slate-500">
+-                        {match.format}
+-                      </p>
+-                    </div>
++                {matchesError && (
++                  <p className="text-sm text-red-400">
++                    Could not load matches: {matchesError}
++                  </p>
++                )}
+ 
+-                    <div className="text-right">
+-                      <p className="text-sm font-semibold text-white">
+-                        {match.score}{" "}
+-                        <span className="text-slate-500">vs</span>{" "}
+-                        {match.opponent}
+-                      </p>
+-                      <p className="mt-1 text-xs text-emerald-400">
+-                        {match.result}
+-                      </p>
++                {!matchesError && recentMatches.length === 0 && (
++                  <p className="text-sm text-slate-500">
++                    No matches stored yet.
++                  </p>
++                )}
++
++                {recentMatches.map((match) => (
++                  <Link
++                    key={match.id}
++                    href={`/matches/${match.id}`}
++                    className="block rounded-xl border border-white/[0.05] bg-white/[0.02] p-4 transition hover:border-cyan-400/40"
++                  >
++                    <div className="flex flex-wrap items-center justify-between gap-4">
++                      <div className="min-w-0">
++                        <p className="text-sm font-semibold text-white">
++                          {match.innings.length
++                            ? match.innings
++                                .map(
++                                  (innings) =>
++                                    innings.team?.short_name ??
++                                    innings.team?.name ??
++                                    "?"
++                                )
++                                .join(" vs ")
++                            : `Match ${match.id}`}
++                        </p>
++                        <p className="mt-1 text-xs text-slate-500">
++                          {[match.format, match.season, match.venue?.name]
++                            .filter(Boolean)
++                            .join(" · ")}
++                        </p>
++                      </div>
++
++                      <div className="text-right">
++                        <p className="text-sm font-semibold tabular-nums text-white">
++                          {match.innings
++                            .map(
++                              (innings) =>
++                                `${innings.runs}/${innings.wickets}`
++                            )
++                            .join("  ·  ") || "—"}
++                        </p>
++                        <p className="mt-1 text-xs text-emerald-400">
++                          {match.winner
++                            ? `${match.winner.name} won`
++                            : "No result recorded"}
++                        </p>
++                      </div>
+                     </div>
+-                  </div>
++                  </Link>
+                 ))}
+               </div>
+             </section>
+diff --git a/frontend/lib/api.ts b/frontend/lib/api.ts
+index d793d7a..f921c2d 100644
+--- a/frontend/lib/api.ts
++++ b/frontend/lib/api.ts
+@@ -386,3 +386,153 @@ export async function getPlayerInsights(
+ 
+   return response.json();
+ }
++
++export interface MatchTeam {
++  id: number;
++  name: string;
++  short_name: string | null;
++}
++
++export interface MatchInningsSummary {
++  number: number;
++  team: MatchTeam | null;
++  runs: number;
++  wickets: number;
++  legal_balls: number;
++  overs: string;
++  target_runs: number | null;
++}
++
++export interface MatchListItem {
++  id: number;
++  date: string | null;
++  format: string;
++  season: string | null;
++  gender: string | null;
++  competition: string | null;
++  venue: { name: string; city: string | null } | null;
++  innings: MatchInningsSummary[];
++  winner: MatchTeam | null;
++  outcome: string | null;
++}
++
++export interface SeasonCount {
++  season: string;
++  matches: number;
++}
++
++export interface MatchList {
++  matches: MatchListItem[];
++  total: number;
++  limit: number;
++  offset: number;
++  formats: string[];
++  seasons: string[];
++  seasonCounts: SeasonCount[];
++}
++
++export interface ScorecardBatter {
++  player_id: number;
++  player_name: string;
++  runs: number;
++  balls: number;
++  fours: number;
++  sixes: number;
++  strike_rate: number;
++  dismissal: string | null;
++}
++
++export interface ScorecardBowler {
++  player_id: number;
++  player_name: string;
++  legal_balls: number;
++  overs: string;
++  runs_conceded: number;
++  wickets: number;
++  economy_rate: number;
++  dot_balls: number;
++}
++
++export interface MatchInningsDetail extends MatchInningsSummary {
++  is_completed: boolean;
++  batting: ScorecardBatter[];
++  bowling: ScorecardBowler[];
++  top_batter: ScorecardBatter | null;
++  top_bowler: ScorecardBowler | null;
++}
++
++export interface MatchDetail {
++  id: number;
++  date: string | null;
++  format: string;
++  season: string | null;
++  gender: string | null;
++  competition: string | null;
++  venue: { name: string; city: string | null } | null;
++  toss_winner: MatchTeam | null;
++  toss_decision: string | null;
++  winner: MatchTeam | null;
++  outcome: string | null;
++  innings: MatchInningsDetail[];
++}
++
++export interface MatchQuery {
++  teamId?: number;
++  matchFormat?: string;
++  season?: string;
++  limit?: number;
++  offset?: number;
++}
++
++export async function getMatches(
++  query: MatchQuery = {}
++): Promise<MatchList> {
++  const params = new URLSearchParams();
++
++  if (query.teamId !== undefined) {
++    params.set("team_id", String(query.teamId));
++  }
++  if (query.matchFormat) {
++    params.set("match_format", query.matchFormat);
++  }
++  if (query.season) {
++    params.set("season", query.season);
++  }
++  params.set("limit", String(query.limit ?? 20));
++  params.set("offset", String(query.offset ?? 0));
++
++  const response = await fetch(
++    `${API_BASE_URL}/api/v1/matches?${params.toString()}`,
++    { cache: "no-store" }
++  );
++
++  if (!response.ok) {
++    throw new Error("Failed to fetch matches");
++  }
++
++  const result = await response.json();
++
++  return {
++    matches: result.data,
++    total: result.total,
++    limit: result.limit,
++    offset: result.offset,
++    formats: result.formats ?? [],
++    seasons: result.seasons ?? [],
++    seasonCounts: result.season_counts ?? [],
++  };
++}
++
++export async function getMatch(matchId: number): Promise<MatchDetail> {
++  const response = await fetch(
++    `${API_BASE_URL}/api/v1/matches/${matchId}`,
++    { cache: "no-store" }
++  );
++
++  if (!response.ok) {
++    throw new Error("Failed to fetch match");
++  }
++
++  const result = await response.json();
++  return result.data;
++}
+-- 
+2.34.1
+

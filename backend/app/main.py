@@ -7,6 +7,9 @@ from app.api.v1.matchups import router as matchups_router
 
 from app.api.v1.teams import router as teams_router
 
+from app.api.v1.matches import router as matches_router
+from app.api.v1.dashboard import router as dashboard_router
+
 app = FastAPI(
     title="CricIQ API",
     description="Cricket Intelligence and Analytics Platform",
@@ -17,6 +20,8 @@ app = FastAPI(
 app.include_router(players_router, prefix="/api/v1")
 app.include_router(matchups_router, prefix="/api/v1")
 app.include_router(teams_router, prefix="/api/v1")
+app.include_router(matches_router, prefix="/api/v1")
+app.include_router(dashboard_router, prefix="/api/v1")
 
 # CORS configuration
 app.add_middleware(
@@ -42,17 +47,4 @@ def health_check():
     return {
         "status": "healthy",
         "service": "CricIQ Backend"
-    }
-
-
-@app.get("/api/v1/dashboard")
-def dashboard():
-    return {
-        "status": "success",
-        "data": {
-            "matches_analysed": 2450,
-            "players_tracked": 1280,
-            "teams_covered": 42,
-            "deliveries_analysed": 1800000
-        }
     }

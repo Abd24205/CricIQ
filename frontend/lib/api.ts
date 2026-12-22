@@ -386,3 +386,153 @@ export async function getPlayerInsights(
 
   return response.json();
 }
+
+export interface MatchTeam {
+  id: number;
+  name: string;
+  short_name: string | null;
+}
+
+export interface MatchInningsSummary {
+  number: number;
+  team: MatchTeam | null;
+  runs: number;
+  wickets: number;
+  legal_balls: number;
+  overs: string;
+  target_runs: number | null;
+}
+
+export interface MatchListItem {
+  id: number;
+  date: string | null;
+  format: string;
+  season: string | null;
+  gender: string | null;
+  competition: string | null;
+  venue: { name: string; city: string | null } | null;
+  innings: MatchInningsSummary[];
+  winner: MatchTeam | null;
+  outcome: string | null;
+}
+
+export interface SeasonCount {
+  season: string;
+  matches: number;
+}
+
+export interface MatchList {
+  matches: MatchListItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  formats: string[];
+  seasons: string[];
+  seasonCounts: SeasonCount[];
+}
+
+export interface ScorecardBatter {
+  player_id: number;
+  player_name: string;
+  runs: number;
+  balls: number;
+  fours: number;
+  sixes: number;
+  strike_rate: number;
+  dismissal: string | null;
+}
+
+export interface ScorecardBowler {
+  player_id: number;
+  player_name: string;
+  legal_balls: number;
+  overs: string;
+  runs_conceded: number;
+  wickets: number;
+  economy_rate: number;
+  dot_balls: number;
+}
+
+export interface MatchInningsDetail extends MatchInningsSummary {
+  is_completed: boolean;
+  batting: ScorecardBatter[];
+  bowling: ScorecardBowler[];
+  top_batter: ScorecardBatter | null;
+  top_bowler: ScorecardBowler | null;
+}
+
+export interface MatchDetail {
+  id: number;
+  date: string | null;
+  format: string;
+  season: string | null;
+  gender: string | null;
+  competition: string | null;
+  venue: { name: string; city: string | null } | null;
+  toss_winner: MatchTeam | null;
+  toss_decision: string | null;
+  winner: MatchTeam | null;
+  outcome: string | null;
+  innings: MatchInningsDetail[];
+}
+
+export interface MatchQuery {
+  teamId?: number;
+  matchFormat?: string;
+  season?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export async function getMatches(
+  query: MatchQuery = {}
+): Promise<MatchList> {
+  const params = new URLSearchParams();
+
+  if (query.teamId !== undefined) {
+    params.set("team_id", String(query.teamId));
+  }
+  if (query.matchFormat) {
+    params.set("match_format", query.matchFormat);
+  }
+  if (query.season) {
+    params.set("season", query.season);
+  }
+  params.set("limit", String(query.limit ?? 20));
+  params.set("offset", String(query.offset ?? 0));
+
+  const response = await fetch(
+    `${API_BASE_URL}/api/v1/matches?${params.toString()}`,
+    { cache: "no-store" }
+  );
+
+  if (!response.ok) {
+    throw new Error("Failed to fetch matches");
+  }
+
+  const result = await response.json();
+
+  return {
+    matches: result.data,
+    total: result.total,
+    limit: result.limit,
+    offset: result.offset,
+    formats: result.formats ?? [],
+    seasons: result.seasons ?? [],
+    seasonCounts: result.season_counts ?? [],
+  };
+}
+
+export async function getMatch(matchId: number): Promise<MatchDetail> {
+  const response = await fetch(
+    `${API_BASE_URL}/api/v1/matches/${matchId}`,
+    { cache: "no-store" }
+  );
+
+  if (!response.ok) {
+    throw new Error("Failed to fetch match");
+  }
+
+  const result = await response.json();
+  return result.data;
+}

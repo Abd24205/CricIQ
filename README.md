@@ -6,6 +6,7 @@ CricIQ is a full-stack cricket analytics application designed to help users expl
 
 ## Features
 
+- Match list, with a full scorecard for every match
 - Player search and profiles
 - Batting and bowling statistics
 - Player comparison
@@ -25,6 +26,27 @@ CricIQ is a full-stack cricket analytics application designed to help users expl
 | Migrations | Alembic |
 | Data processing | Pandas, NumPy |
 | Data source | Cricsheet |
+
+## API
+
+Everything is served under `/api/v1`:
+
+| Endpoint | What it returns |
+|---|---|
+| `GET /dashboard` | Counts read straight from the database |
+| `GET /matches` | Match list, newest first. Filters: `team_id`, `match_format`, `season`, `limit`, `offset` |
+| `GET /matches/{id}` | One match with innings totals, batting and bowling scorecards, and the top performer in each innings |
+| `GET /players/search?q=` | Player search across names, aliases and profiles |
+| `GET /players/{id}` | Player profile |
+| `GET /players/{id}/batting` | Batting statistics, optional `match_format` |
+| `GET /players/{id}/bowling` | Bowling statistics, optional `match_format` |
+| `GET /players/{id}/shot-analysis` | Scoring distribution and phase splits |
+| `GET /players/{id}/insights` | Strengths and weaknesses, with minimum-sample gates |
+| `POST /players/compare` | Two to four players side by side |
+| `GET /matchups/?batter_id=&bowler_id=` | Batter versus bowler record |
+| `GET /teams/` | Teams, with matches played |
+| `GET /teams/{id}` | Team overview |
+| `GET /teams/{id}/head-to-head/{opponent_id}` | Head to head record |
 
 ## Project Structure
 

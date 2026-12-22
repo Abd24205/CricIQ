@@ -6,9 +6,12 @@ import Link from "next/link";
 
 import {
   getDashboardStats,
+  getMatches,
   searchPlayers,
   type DashboardStats,
+  type MatchListItem,
   type PlayerSearchResult,
+  type SeasonCount,
 } from "@/lib/api";
 
 const stats = [
@@ -18,40 +21,14 @@ const stats = [
   { label: "Deliveries Analysed", key: "deliveries_analysed", icon: "📊" },
 ] as const;
 
-const matches = [
-  {
-    teams: "India vs Australia",
-    format: "ODI · 2nd Match",
-    score: "287/6",
-    opponent: "284/10",
-    result: "India won by 3 runs",
-    status: "Completed",
-  },
-  {
-    teams: "England vs South Africa",
-    format: "T20I · 1st Match",
-    score: "192/5",
-    opponent: "184/8",
-    result: "England won by 8 wickets",
-    status: "Completed",
-  },
-  {
-    teams: "Mumbai vs Chennai",
-    format: "IPL · League Match",
-    score: "176/4",
-    opponent: "178/6",
-    result: "Chennai won by 4 wickets",
-    status: "Completed",
-  },
-];
-
 const navItems = [
-  { icon: "◫", label: "Overview", active: true },
-  { icon: "🏏", label: "Matches" },
-  { icon: "♙", label: "Players" },
-  { icon: "♜", label: "Teams" },
-  { icon: "⇄", label: "Comparisons" },
-  { icon: "◈", label: "Analytics" },
+  { icon: "◫", label: "Overview", href: "/", active: true },
+  { icon: "🏏", label: "Matches", href: "/matches" },
+  { icon: "♙", label: "Players", href: "/#player-search" },
+  { icon: "♜", label: "Teams", href: "/teams" },
+  { icon: "⇄", label: "Comparisons", href: "/compare" },
+  { icon: "◈", label: "Matchups", href: "/matchups" },
+  { icon: "📈", label: "Shot analysis", href: "/shot-analysis" },
 ];
 
 function SectionTitle({
@@ -83,11 +60,32 @@ function Dashboard() {
   const [playerSearchLoading, setPlayerSearchLoading] = useState(false);
   const [playerSearchError, setPlayerSearchError] = useState("");
 
+  const [recentMatches, setRecentMatches] = useState<MatchListItem[]>([]);
+  const [matchesTotal, setMatchesTotal] = useState(0);
+  const [seasonCounts, setSeasonCounts] = useState<SeasonCount[]>([]);
+  const [formats, setFormats] = useState<string[]>([]);
+  const [seasons, setSeasons] = useState<string[]>([]);
+  const [matchesError, setMatchesError] = useState("");
+
   // Fetch dashboard statistics
   useEffect(() => {
     getDashboardStats()
       .then(setDashboardData)
       .catch((error) => setApiError(error.message));
+  }, []);
+
+  // Recent matches, the season split and the coverage panel all come from
+  // one call, so the dashboard only states what the database actually holds.
+  useEffect(() => {
+    getMatches({ limit: 5 })
+      .then((data) => {
+        setRecentMatches(data.matches);
+        setMatchesTotal(data.total);
+        setSeasonCounts(data.seasonCounts);
+        setFormats(data.formats);
+        setSeasons(data.seasons);
+      })
+      .catch((error) => setMatchesError(error.message));
   }, []);
 
   // Search players through the CricIQ API
@@ -162,9 +160,9 @@ function Dashboard() {
 
           <nav className="space-y-2">
             {navItems.map((item) => (
-              <a
+              <Link
                 key={item.label}
-                href="#"
+                href={item.href}
                 className={`flex items-center gap-3 rounded-xl px-4 py-3 text-sm transition ${
                   item.active
                     ? "border border-blue-500/20 bg-blue-600/15 font-medium text-blue-400"
@@ -177,7 +175,7 @@ function Dashboard() {
                 {item.active && (
                   <span className="ml-auto h-1.5 w-1.5 rounded-full bg-blue-400" />
                 )}
-              </a>
+              </Link>
             ))}
           </nav>
 
@@ -251,8 +249,8 @@ function Dashboard() {
                 </p>
               </div>
 
-              <div className="rounded-lg border border-amber-500/20 bg-amber-500/[0.07] px-3 py-2 text-xs text-amber-300">
-                DEMO DATA · NOT LIVE
+              <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/[0.07] px-3 py-2 text-xs text-emerald-300">
+                HISTORICAL DATA · CRICSHEET
               </div>
             </section>
 
@@ -295,155 +293,104 @@ function Dashboard() {
               <div className="rounded-2xl border border-white/[0.07] bg-[#101a2c] p-5 xl:col-span-2">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <SectionTitle
-                    title="Batting Performance"
-                    subtitle="Illustrative scoring trends across sample matches"
+                    title="Matches by season"
+                    subtitle="Counted from the matches table"
                   />
                   <span className="rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-400">
-                    Sample season
+                    {matchesTotal.toLocaleString("en-IN")} matches
                   </span>
                 </div>
 
-                <div className="mt-7">
-                  <div className="mb-3 flex justify-between text-xs text-slate-500">
-                    <span>Average runs per match</span>
-                    <span className="text-blue-400">Sample trend</span>
-                  </div>
+                {seasonCounts.length === 0 ? (
+                  <p className="mt-10 text-sm text-slate-500">
+                    No seasons stored yet.
+                  </p>
+                ) : (
+                  <div className="mt-7 flex h-52 items-end gap-2">
+                    {seasonCounts.map((row) => {
+                      const peak = Math.max(
+                        ...seasonCounts.map((item) => item.matches),
+                        1
+                      );
+                      const height = Math.max(
+                        4,
+                        Math.round((row.matches / peak) * 140)
+                      );
 
-                  <div className="relative h-52 w-full">
-                    <div className="absolute inset-0 flex flex-col justify-between">
-                      {[300, 225, 150, 75, 0].map((n) => (
+                      return (
                         <div
-                          key={n}
-                          className="flex items-center gap-3"
+                          key={row.season}
+                          className="flex h-full flex-1 flex-col items-center justify-end gap-2"
                         >
-                          <span className="w-7 text-right text-[10px] text-slate-600">
-                            {n}
+                          <span className="text-[10px] tabular-nums text-slate-400">
+                            {row.matches}
                           </span>
-                          <div className="h-px flex-1 border-t border-dashed border-white/[0.07]" />
+                          <div
+                            className="w-full rounded-t-md bg-blue-500/70"
+                            style={{ height }}
+                          />
+                          <span className="text-[10px] text-slate-500">
+                            {row.season}
+                          </span>
                         </div>
-                      ))}
-                    </div>
-
-                    <svg
-                      viewBox="0 0 600 190"
-                      preserveAspectRatio="none"
-                      className="absolute inset-0 h-full w-full overflow-visible"
-                    >
-                      <defs>
-                        <linearGradient
-                          id="chartFill"
-                          x1="0"
-                          x2="0"
-                          y1="0"
-                          y2="1"
-                        >
-                          <stop
-                            offset="0%"
-                            stopColor="#3b82f6"
-                            stopOpacity=".28"
-                          />
-                          <stop
-                            offset="100%"
-                            stopColor="#3b82f6"
-                            stopOpacity="0"
-                          />
-                        </linearGradient>
-                      </defs>
-
-                      <path
-                        d="M0 135 C45 120 55 110 100 118 S160 90 200 100 S270 60 300 82 S360 45 400 62 S465 30 500 52 S560 22 600 30 L600 190 L0 190 Z"
-                        fill="url(#chartFill)"
-                      />
-
-                      <path
-                        d="M0 135 C45 120 55 110 100 118 S160 90 200 100 S270 60 300 82 S360 45 400 62 S465 30 500 52 S560 22 600 30"
-                        fill="none"
-                        stroke="#60a5fa"
-                        strokeWidth="3"
-                        vectorEffect="non-scaling-stroke"
-                      />
-                    </svg>
+                      );
+                    })}
                   </div>
-
-                  <div className="ml-10 mt-3 flex justify-between text-[10px] text-slate-500">
-                    {[
-                      "Match 1",
-                      "Match 2",
-                      "Match 3",
-                      "Match 4",
-                      "Match 5",
-                      "Match 6",
-                    ].map((x) => (
-                      <span key={x}>{x}</span>
-                    ))}
-                  </div>
-                </div>
+                )}
               </div>
 
               <div className="rounded-2xl border border-white/[0.07] bg-[#101a2c] p-5">
                 <SectionTitle
-                  title="Performance Snapshot"
-                  subtitle="Illustrative team distribution"
+                  title="Dataset coverage"
+                  subtitle="What is actually stored"
                 />
 
-                <div className="mt-8 flex justify-center">
-                  <div
-                    className="relative flex h-40 w-40 items-center justify-center rounded-full"
-                    style={{
-                      background:
-                        "conic-gradient(#3b82f6 0% 42%, #10b981 42% 72%, #8b5cf6 72% 88%, #334155 88% 100%)",
-                    }}
-                  >
-                    <div className="flex h-28 w-28 flex-col items-center justify-center rounded-full bg-[#101a2c]">
-                      <span className="text-3xl font-bold text-white">
-                        100%
-                      </span>
-                      <span className="text-[10px] text-slate-500">
-                        Sample split
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="mt-7 space-y-3">
+                <dl className="mt-6 space-y-4">
                   {[
                     {
-                      label: "International",
-                      value: "42%",
-                      color: "bg-blue-500",
+                      label: "Formats",
+                      value: formats.length ? formats.join(" · ") : "—",
                     },
                     {
-                      label: "Domestic",
-                      value: "30%",
-                      color: "bg-emerald-500",
+                      label: "Seasons",
+                      value: seasons.length ? seasons.join(", ") : "—",
                     },
                     {
-                      label: "Franchise",
-                      value: "16%",
-                      color: "bg-violet-500",
+                      label: "Matches",
+                      value: matchesTotal.toLocaleString("en-IN"),
                     },
                     {
-                      label: "Other",
-                      value: "12%",
-                      color: "bg-slate-600",
+                      label: "Teams",
+                      value: dashboardData
+                        ? dashboardData.teams_covered.toLocaleString("en-IN")
+                        : "…",
                     },
-                  ].map((item) => (
+                    {
+                      label: "Players",
+                      value: dashboardData
+                        ? dashboardData.players_tracked.toLocaleString("en-IN")
+                        : "…",
+                    },
+                    {
+                      label: "Deliveries",
+                      value: dashboardData
+                        ? dashboardData.deliveries_analysed.toLocaleString("en-IN")
+                        : "…",
+                    },
+                  ].map((row) => (
                     <div
-                      key={item.label}
-                      className="flex items-center justify-between text-xs"
+                      key={row.label}
+                      className="flex items-baseline justify-between gap-3 border-b border-white/[0.05] pb-3 last:border-0 last:pb-0"
                     >
-                      <span className="flex items-center gap-2 text-slate-400">
-                        <span
-                          className={`h-2 w-2 rounded-full ${item.color}`}
-                        />
-                        {item.label}
-                      </span>
-                      <span className="font-medium text-white">
-                        {item.value}
-                      </span>
+                      <dt className="text-xs uppercase tracking-wider text-slate-500">
+                        {row.label}
+                      </dt>
+                      <dd className="text-right text-sm font-medium text-white">
+                        {row.value}
+                      </dd>
                     </div>
                   ))}
-                </div>
+                </dl>
               </div>
             </section>
 
@@ -452,39 +399,73 @@ function Dashboard() {
               <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
                 <SectionTitle
                   title="Recent Matches"
-                  subtitle="Sample match results for dashboard development"
+                  subtitle="Newest matches in the database"
                 />
-                <button className="text-xs font-medium text-blue-400">
+                <Link
+                  href="/matches"
+                  className="text-xs font-medium text-blue-400 hover:text-blue-300"
+                >
                   View all →
-                </button>
+                </Link>
               </div>
 
               <div className="space-y-3">
-                {matches.map((match) => (
-                  <div
-                    key={match.teams}
-                    className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-white/[0.05] bg-white/[0.02] p-4"
-                  >
-                    <div className="min-w-0">
-                      <p className="text-sm font-semibold text-white">
-                        {match.teams}
-                      </p>
-                      <p className="mt-1 text-xs text-slate-500">
-                        {match.format}
-                      </p>
-                    </div>
+                {matchesError && (
+                  <p className="text-sm text-red-400">
+                    Could not load matches: {matchesError}
+                  </p>
+                )}
 
-                    <div className="text-right">
-                      <p className="text-sm font-semibold text-white">
-                        {match.score}{" "}
-                        <span className="text-slate-500">vs</span>{" "}
-                        {match.opponent}
-                      </p>
-                      <p className="mt-1 text-xs text-emerald-400">
-                        {match.result}
-                      </p>
+                {!matchesError && recentMatches.length === 0 && (
+                  <p className="text-sm text-slate-500">
+                    No matches stored yet.
+                  </p>
+                )}
+
+                {recentMatches.map((match) => (
+                  <Link
+                    key={match.id}
+                    href={`/matches/${match.id}`}
+                    className="block rounded-xl border border-white/[0.05] bg-white/[0.02] p-4 transition hover:border-cyan-400/40"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-4">
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-white">
+                          {match.innings.length
+                            ? match.innings
+                                .map(
+                                  (innings) =>
+                                    innings.team?.short_name ??
+                                    innings.team?.name ??
+                                    "?"
+                                )
+                                .join(" vs ")
+                            : `Match ${match.id}`}
+                        </p>
+                        <p className="mt-1 text-xs text-slate-500">
+                          {[match.format, match.season, match.venue?.name]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </p>
+                      </div>
+
+                      <div className="text-right">
+                        <p className="text-sm font-semibold tabular-nums text-white">
+                          {match.innings
+                            .map(
+                              (innings) =>
+                                `${innings.runs}/${innings.wickets}`
+                            )
+                            .join("  ·  ") || "—"}
+                        </p>
+                        <p className="mt-1 text-xs text-emerald-400">
+                          {match.winner
+                            ? `${match.winner.name} won`
+                            : "No result recorded"}
+                        </p>
+                      </div>
                     </div>
-                  </div>
+                  </Link>
                 ))}
               </div>
             </section>
