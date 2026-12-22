@@ -536,3 +536,53 @@ export async function getMatch(matchId: number): Promise<MatchDetail> {
   const result = await response.json();
   return result.data;
 }
+
+export interface LeadingScorer {
+  player_id: number;
+  player_name: string;
+  runs: number;
+  balls: number;
+  strike_rate: number;
+  innings: number;
+}
+
+export interface LeadingBowler {
+  player_id: number;
+  player_name: string;
+  wickets: number;
+  runs_conceded: number;
+  legal_balls: number;
+  overs: string;
+  economy_rate: number;
+}
+
+export interface HighestTotal {
+  match_id: number;
+  team: string | null;
+  opponent: string | null;
+  runs: number;
+  wickets: number;
+  legal_balls: number;
+  overs: string;
+  date: string | null;
+}
+
+export interface Insights {
+  leading_run_scorers: LeadingScorer[];
+  leading_wicket_takers: LeadingBowler[];
+  highest_team_totals: HighestTotal[];
+}
+
+export async function getInsights(limit = 3): Promise<Insights> {
+  const response = await fetch(
+    `${API_BASE_URL}/api/v1/insights?limit=${limit}`,
+    { cache: "no-store" }
+  );
+
+  if (!response.ok) {
+    throw new Error("Failed to fetch insights");
+  }
+
+  const result = await response.json();
+  return result.data;
+}

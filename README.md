@@ -6,6 +6,7 @@ CricIQ is a full-stack cricket analytics application designed to help users expl
 
 ## Features
 
+- Overview dashboard led by the latest match and the leading figures in the dataset
 - Match list, with a full scorecard for every match
 - Player search and profiles
 - Batting and bowling statistics
@@ -34,6 +35,7 @@ Everything is served under `/api/v1`:
 | Endpoint | What it returns |
 |---|---|
 | `GET /dashboard` | Counts read straight from the database |
+| `GET /insights` | Leading run scorers, leading wicket takers and highest team totals, each with the sample behind it |
 | `GET /matches` | Match list, newest first. Filters: `team_id`, `match_format`, `season`, `limit`, `offset` |
 | `GET /matches/{id}` | One match with innings totals, batting and bowling scorecards, and the top performer in each innings |
 | `GET /players/search?q=` | Player search across names, aliases and profiles |

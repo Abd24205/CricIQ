@@ -104,26 +104,26 @@ export default function ShotAnalysisPage() {
   ] as const;
 
   return (
-    <main className="min-h-screen bg-[#080d19] text-white px-5 py-8 md:px-10">
+    <main className="min-h-screen bg-[#F7F4EE] text-[#14261F] px-5 py-8 md:px-10">
       <div className="max-w-7xl mx-auto space-y-8">
 
         <header>
-          <p className="text-sm uppercase tracking-[0.3em] text-cyan-400">
+          <p className="text-sm uppercase tracking-[0.3em] text-[#1B5E43]">
             CricIQ Analytics
           </p>
-          <h1 className="text-3xl md:text-4xl font-bold mt-3">
+          <h1 className="font-serif text-3xl md:text-4xl font-bold mt-3">
             Shot Analysis
           </h1>
-          <p className="text-slate-400 mt-2">
+          <p className="text-[#4A6357] mt-2">
             Explore batting patterns and scoring performance.
           </p>
         </header>
 
-        <section className="rounded-2xl border border-slate-800 bg-[#111827] p-5">
+        <section className="rounded-2xl border border-[#E3DCCD] bg-white p-5">
           <div className="grid md:grid-cols-2 gap-5">
 
             <div className="relative">
-              <label className="block text-sm text-slate-400 mb-2">
+              <label className="block text-sm text-[#4A6357] mb-2">
                 Search player
               </label>
 
@@ -135,21 +135,21 @@ export default function ShotAnalysisPage() {
                   setAnalysis(null);
                 }}
                 placeholder="Enter player name..."
-                className="w-full rounded-xl bg-[#080d19] border border-slate-700 p-3 outline-none focus:border-cyan-400"
+                className="w-full rounded-xl bg-[#F7F4EE] border border-[#DCD4C4] p-3 outline-none focus:border-[#1B5E43]"
               />
 
               {players.length > 0 && (
-                <div className="absolute z-20 top-full mt-2 w-full rounded-xl border border-slate-700 bg-[#172033] shadow-xl max-h-60 overflow-y-auto">
+                <div className="absolute z-20 top-full mt-2 w-full rounded-xl border border-[#DCD4C4] bg-[#FBF8F2] shadow-xl max-h-60 overflow-y-auto">
                   {players.map((player) => (
                     <button
                       key={player.id}
                       onClick={() => analysePlayer(player)}
-                      className="w-full text-left p-3 hover:bg-slate-700 border-b border-slate-700 last:border-0"
+                      className="w-full text-left p-3 hover:bg-[#DCD4C4] border-b border-[#DCD4C4] last:border-0"
                     >
                       <span className="block font-medium">
                         {player.display_name || player.full_name}
                       </span>
-                      <span className="text-xs text-slate-400">
+                      <span className="text-xs text-[#4A6357]">
                         {player.country || "Player"}
                       </span>
                     </button>
@@ -159,7 +159,7 @@ export default function ShotAnalysisPage() {
             </div>
 
             <div>
-              <label className="block text-sm text-slate-400 mb-2">
+              <label className="block text-sm text-[#4A6357] mb-2">
                 Match format
               </label>
               <div className="flex gap-2">
@@ -169,8 +169,8 @@ export default function ShotAnalysisPage() {
                     onClick={() => changeFormat(item)}
                     className={`flex-1 rounded-xl p-3 border ${
                       format === item
-                        ? "bg-cyan-500/20 border-cyan-400 text-cyan-300"
-                        : "bg-[#080d19] border-slate-700 text-slate-400"
+                        ? "bg-[#1B5E43]/20 border-[#1B5E43] text-[#1B5E43]"
+                        : "bg-[#F7F4EE] border-[#DCD4C4] text-[#4A6357]"
                     }`}
                   >
                     {item}
@@ -186,20 +186,20 @@ export default function ShotAnalysisPage() {
               else setError("Select a player from the search results.");
             }}
             disabled={loading || !selectedPlayer}
-            className="mt-5 rounded-xl bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 font-semibold px-6 py-3"
+            className="mt-5 rounded-xl bg-[#1B5E43] hover:bg-[#1B5E43] disabled:opacity-40 text-[#F7F4EE] font-semibold px-6 py-3"
           >
             {loading ? "Analysing..." : "Analyse Player"}
           </button>
         </section>
 
         {error && (
-          <div className="rounded-xl border border-red-500/30 bg-red-500/10 text-red-300 p-4">
+          <div className="rounded-xl border border-[#9B2C2C]/30 bg-[#9B2C2C]/[0.07] text-[#9B2C2C] p-4">
             {error}
           </div>
         )}
 
         {loading && (
-          <p className="text-cyan-300 animate-pulse">
+          <p className="text-[#1B5E43] animate-pulse">
             Calculating batting analytics...
           </p>
         )}
@@ -207,7 +207,7 @@ export default function ShotAnalysisPage() {
         {analysis && (
           <>
             <section>
-              <h2 className="text-xl font-semibold mb-4">
+              <h2 className="font-serif text-xl font-semibold mb-4">
                 {analysis.player_name} — {analysis.match_format}
               </h2>
 
@@ -220,10 +220,10 @@ export default function ShotAnalysisPage() {
                 ].map(([label, value]) => (
                   <div
                     key={label}
-                    className="rounded-2xl border border-slate-800 bg-[#111827] p-5"
+                    className="rounded-2xl border border-[#E3DCCD] bg-white p-5"
                   >
-                    <p className="text-sm text-slate-400">{label}</p>
-                    <p className="text-2xl md:text-3xl font-bold mt-2 text-cyan-300">
+                    <p className="text-sm text-[#4A6357]">{label}</p>
+                    <p className="text-2xl md:text-3xl font-bold mt-2 text-[#1B5E43]">
                       {value}
                     </p>
                   </div>
@@ -233,7 +233,7 @@ export default function ShotAnalysisPage() {
 
             <section className="grid lg:grid-cols-2 gap-5">
 
-              <div className="rounded-2xl border border-slate-800 bg-[#111827] p-6">
+              <div className="rounded-2xl border border-[#E3DCCD] bg-white p-6">
                 <h2 className="text-lg font-semibold mb-6">
                   Runs Distribution
                 </h2>
@@ -242,7 +242,7 @@ export default function ShotAnalysisPage() {
                   {distributionItems.map((item) => (
                     <div key={item.label}>
                       <div className="flex justify-between text-sm mb-2">
-                        <span className="text-slate-300">
+                        <span className="text-[#33544A]">
                           {item.label}
                         </span>
                         <span className="font-semibold">
@@ -250,9 +250,9 @@ export default function ShotAnalysisPage() {
                         </span>
                       </div>
 
-                      <div className="h-3 bg-slate-800 rounded-full overflow-hidden">
+                      <div className="h-3 bg-[#EFE9DE] rounded-full overflow-hidden">
                         <div
-                          className="h-full bg-cyan-400 rounded-full"
+                          className="h-full bg-[#1B5E43] rounded-full text-[#F7F4EE]"
                           style={{
                             width: `${(item.value / maxDistribution) * 100}%`,
                           }}
@@ -263,28 +263,28 @@ export default function ShotAnalysisPage() {
                 </div>
               </div>
 
-              <div className="rounded-2xl border border-slate-800 bg-[#111827] p-6">
+              <div className="rounded-2xl border border-[#E3DCCD] bg-white p-6">
                 <h2 className="text-lg font-semibold mb-6">
                   Boundary Analysis
                 </h2>
 
                 <div className="grid grid-cols-2 gap-4">
-                  <div className="rounded-xl bg-[#080d19] p-5">
-                    <p className="text-slate-400 text-sm">Boundary runs</p>
-                    <p className="text-3xl font-bold text-cyan-300 mt-2">
+                  <div className="rounded-xl bg-[#F7F4EE] p-5">
+                    <p className="text-[#4A6357] text-sm">Boundary runs</p>
+                    <p className="text-3xl font-bold text-[#1B5E43] mt-2">
                       {analysis.boundary_runs.toLocaleString()}
                     </p>
                   </div>
 
-                  <div className="rounded-xl bg-[#080d19] p-5">
-                    <p className="text-slate-400 text-sm">Balls faced</p>
+                  <div className="rounded-xl bg-[#F7F4EE] p-5">
+                    <p className="text-[#4A6357] text-sm">Balls faced</p>
                     <p className="text-3xl font-bold mt-2">
                       {analysis.balls_faced.toLocaleString()}
                     </p>
                   </div>
 
-                  <div className="rounded-xl bg-[#080d19] p-5">
-                    <p className="text-slate-400 text-sm">Four percentage</p>
+                  <div className="rounded-xl bg-[#F7F4EE] p-5">
+                    <p className="text-[#4A6357] text-sm">Four percentage</p>
                     <p className="text-2xl font-bold mt-2">
                       {analysis.total_runs > 0
                         ? ((analysis.fours * 4 / analysis.total_runs) * 100).toFixed(1)
@@ -292,8 +292,8 @@ export default function ShotAnalysisPage() {
                     </p>
                   </div>
 
-                  <div className="rounded-xl bg-[#080d19] p-5">
-                    <p className="text-slate-400 text-sm">Six percentage</p>
+                  <div className="rounded-xl bg-[#F7F4EE] p-5">
+                    <p className="text-[#4A6357] text-sm">Six percentage</p>
                     <p className="text-2xl font-bold mt-2">
                       {analysis.total_runs > 0
                         ? ((analysis.sixes * 6 / analysis.total_runs) * 100).toFixed(1)
@@ -304,8 +304,8 @@ export default function ShotAnalysisPage() {
               </div>
             </section>
 
-            <section className="rounded-2xl border border-slate-800 bg-[#111827] p-6">
-              <h2 className="text-xl font-semibold mb-6">
+            <section className="rounded-2xl border border-[#E3DCCD] bg-white p-6">
+              <h2 className="font-serif text-xl font-semibold mb-6">
                 Performance by innings phase
               </h2>
 
@@ -316,19 +316,19 @@ export default function ShotAnalysisPage() {
                   return (
                     <div
                       key={phase.key}
-                      className="rounded-xl bg-[#080d19] border border-slate-800 p-5"
+                      className="rounded-xl bg-[#F7F4EE] border border-[#E3DCCD] p-5"
                     >
-                      <p className="font-semibold text-cyan-300">
+                      <p className="font-semibold text-[#1B5E43]">
                         {phase.label}
                       </p>
-                      <p className="text-xs text-slate-500 mt-1">
+                      <p className="text-xs text-[#4A6357] mt-1">
                         {phase.range}
                       </p>
 
                       <p className="text-3xl font-bold mt-5">
                         {stats.runs.toLocaleString()}
                       </p>
-                      <p className="text-xs text-slate-400">
+                      <p className="text-xs text-[#4A6357]">
                         Runs scored
                       </p>
 
@@ -337,7 +337,7 @@ export default function ShotAnalysisPage() {
                           <p className="text-xl font-semibold">
                             {stats.strike_rate.toFixed(2)}
                           </p>
-                          <p className="text-xs text-slate-400">
+                          <p className="text-xs text-[#4A6357]">
                             Strike rate
                           </p>
                         </div>
@@ -345,7 +345,7 @@ export default function ShotAnalysisPage() {
                           <p className="text-xl font-semibold">
                             {stats.balls_faced.toLocaleString()}
                           </p>
-                          <p className="text-xs text-slate-400">
+                          <p className="text-xs text-[#4A6357]">
                             Balls faced
                           </p>
                         </div>
@@ -353,13 +353,13 @@ export default function ShotAnalysisPage() {
                           <p className="text-xl font-semibold">
                             {stats.fours}
                           </p>
-                          <p className="text-xs text-slate-400">Fours</p>
+                          <p className="text-xs text-[#4A6357]">Fours</p>
                         </div>
                         <div>
                           <p className="text-xl font-semibold">
                             {stats.sixes}
                           </p>
-                          <p className="text-xs text-slate-400">Sixes</p>
+                          <p className="text-xs text-[#4A6357]">Sixes</p>
                         </div>
                       </div>
                     </div>
@@ -368,11 +368,11 @@ export default function ShotAnalysisPage() {
               </div>
             </section>
 
-            <section className="rounded-2xl border border-amber-500/30 bg-amber-500/5 p-5">
-              <h2 className="font-semibold text-amber-300">
+            <section className="rounded-2xl border border-[#A84A22]/30 bg-[#A84A22]/5 p-5">
+              <h2 className="font-semibold text-[#A84A22]">
                 Data transparency
               </h2>
-              <p className="text-sm text-slate-300 mt-2">
+              <p className="text-sm text-[#33544A] mt-2">
                 {analysis.dataset_scope}. Actual shot coordinates and
                 shot directions are not available in this dataset.
                 CricIQ reports verified scoring statistics and does

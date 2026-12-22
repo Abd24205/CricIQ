@@ -4,51 +4,9 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 
 import { getMatches, type MatchListItem } from "@/lib/api";
+import { formatDate, resultLabel } from "@/lib/format";
 
 const PAGE_SIZE = 20;
-
-function formatDate(value: string | null) {
-  if (!value) return "Date unknown";
-  const date = new Date(`${value}T00:00:00`);
-  if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleDateString("en-IN", {
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-  });
-}
-
-function resultLabel(match: MatchListItem) {
-  if (!match.winner) return "No result recorded";
-
-  // With two innings the margin can be worked out from the totals we store:
-  // a successful chase is won by the wickets left, otherwise by the run gap.
-  if (match.innings.length === 2) {
-    const [first, second] = match.innings;
-    const wonBattingSecond = second.team?.id === match.winner.id;
-
-    if (wonBattingSecond) {
-      const wicketsInHand = 10 - second.wickets;
-      if (wicketsInHand > 0) {
-        return `${match.winner.name} won by ${wicketsInHand} wicket${
-          wicketsInHand === 1 ? "" : "s"
-        }`;
-      }
-      return `${match.winner.name} won`;
-    }
-
-    if (first.team?.id === match.winner.id) {
-      const margin = first.runs - second.runs;
-      if (margin > 0) {
-        return `${match.winner.name} won by ${margin} run${
-          margin === 1 ? "" : "s"
-        }`;
-      }
-    }
-  }
-
-  return `${match.winner.name} won`;
-}
 
 function MatchRow({ match }: { match: MatchListItem }) {
   const details = [match.competition, match.venue?.name, match.venue?.city]
@@ -58,22 +16,22 @@ function MatchRow({ match }: { match: MatchListItem }) {
   return (
     <Link
       href={`/matches/${match.id}`}
-      className="block rounded-2xl border border-white/10 bg-[#111827] p-5 transition hover:border-cyan-400/40 hover:bg-[#132033]"
+      className="block rounded-2xl border border-[#E3DCCD] bg-white p-5 transition hover:border-[#1B5E43]/45 hover:bg-[#FBF8F2]"
     >
       <div className="flex flex-wrap items-start justify-between gap-5">
         <div className="min-w-0">
-          <p className="text-xs uppercase tracking-wider text-slate-500">
+          <p className="text-xs uppercase tracking-wider text-[#4A6357]">
             {formatDate(match.date)}
             {match.format ? ` · ${match.format}` : ""}
           </p>
           {details && (
-            <p className="mt-1 truncate text-xs text-slate-600">{details}</p>
+            <p className="mt-1 truncate text-xs text-[#4A6357]">{details}</p>
           )}
         </div>
 
         <div className="flex min-w-[220px] flex-col gap-1">
           {match.innings.length === 0 && (
-            <p className="text-xs text-slate-500">
+            <p className="text-xs text-[#4A6357]">
               No innings stored for this match
             </p>
           )}
@@ -83,14 +41,14 @@ function MatchRow({ match }: { match: MatchListItem }) {
               key={innings.number}
               className="flex items-baseline justify-between gap-4 text-sm"
             >
-              <span className="truncate text-slate-200">
+              <span className="truncate text-[#1F3A30]">
                 {innings.team?.short_name ?? innings.team?.name ?? "Unknown"}
               </span>
               <span className="shrink-0 tabular-nums">
-                <span className="font-semibold text-white">
+                <span className="font-semibold text-[#14261F]">
                   {innings.runs}/{innings.wickets}
                 </span>
-                <span className="ml-2 text-xs text-slate-500">
+                <span className="ml-2 text-xs text-[#4A6357]">
                   ({innings.overs})
                 </span>
               </span>
@@ -99,9 +57,9 @@ function MatchRow({ match }: { match: MatchListItem }) {
         </div>
       </div>
 
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-3">
-        <span className="text-xs text-emerald-400">{resultLabel(match)}</span>
-        <span className="text-xs text-cyan-400">Open match →</span>
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-[#E7E0D3] pt-3">
+        <span className="text-xs text-[#A84A22]">{resultLabel(match)}</span>
+        <span className="text-xs text-[#1B5E43]">Open match →</span>
       </div>
     </Link>
   );
@@ -174,29 +132,29 @@ export default function MatchesPage() {
   const filtered = Boolean(matchFormat || season);
 
   return (
-    <main className="min-h-screen bg-[#080d18] text-white">
+    <main className="min-h-screen bg-[#F7F4EE] text-[#14261F]">
       <div className="mx-auto max-w-7xl px-5 py-10">
         <div className="mb-8">
-          <Link href="/" className="text-sm text-slate-400 hover:text-white">
+          <Link href="/" className="text-sm text-[#4A6357] hover:text-[#14261F]">
             ← Back to Dashboard
           </Link>
 
           <div className="mt-6 flex flex-col justify-between gap-4 md:flex-row md:items-end">
             <div>
-              <p className="text-sm font-semibold uppercase tracking-[0.25em] text-cyan-400">
+              <p className="text-sm font-semibold uppercase tracking-[0.25em] text-[#1B5E43]">
                 CricIQ Analytics
               </p>
-              <h1 className="mt-2 text-4xl font-bold tracking-tight md:text-5xl">
+              <h1 className="font-serif mt-2 text-4xl font-bold tracking-tight md:text-5xl">
                 Matches
               </h1>
-              <p className="mt-3 text-slate-400">
+              <p className="mt-3 text-[#4A6357]">
                 Every match in the database, newest first. Open one for the
                 full scorecard.
               </p>
             </div>
 
-            <div className="rounded-xl border border-cyan-400/20 bg-cyan-400/10 px-4 py-3">
-              <p className="text-xs uppercase tracking-wider text-cyan-300">
+            <div className="rounded-xl border border-[#1B5E43]/25 bg-[#1B5E43]/10 px-4 py-3">
+              <p className="text-xs uppercase tracking-wider text-[#1B5E43]">
                 Matches found
               </p>
               <p className="mt-1 text-lg font-bold tabular-nums">
@@ -207,18 +165,18 @@ export default function MatchesPage() {
         </div>
 
         {error && (
-          <div className="mb-6 rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-300">
+          <div className="mb-6 rounded-xl border border-[#9B2C2C]/30 bg-[#9B2C2C]/[0.07] p-4 text-sm text-[#9B2C2C]">
             {error}
           </div>
         )}
 
         <section className="mb-6 flex flex-wrap items-center gap-3">
-          <label className="flex items-center gap-2 text-xs uppercase tracking-wider text-slate-500">
+          <label className="flex items-center gap-2 text-xs uppercase tracking-wider text-[#4A6357]">
             Format
             <select
               value={matchFormat}
               onChange={(event) => setMatchFormat(event.target.value)}
-              className="rounded-xl border border-white/10 bg-[#111827] px-3 py-2 text-sm normal-case tracking-normal text-white outline-none focus:border-cyan-400"
+              className="rounded-xl border border-[#E3DCCD] bg-white px-3 py-2 text-sm normal-case tracking-normal text-[#14261F] outline-none focus:border-[#1B5E43]"
             >
               <option value="">All formats</option>
               {formats.map((value) => (
@@ -229,12 +187,12 @@ export default function MatchesPage() {
             </select>
           </label>
 
-          <label className="flex items-center gap-2 text-xs uppercase tracking-wider text-slate-500">
+          <label className="flex items-center gap-2 text-xs uppercase tracking-wider text-[#4A6357]">
             Season
             <select
               value={season}
               onChange={(event) => setSeason(event.target.value)}
-              className="rounded-xl border border-white/10 bg-[#111827] px-3 py-2 text-sm normal-case tracking-normal text-white outline-none focus:border-cyan-400"
+              className="rounded-xl border border-[#E3DCCD] bg-white px-3 py-2 text-sm normal-case tracking-normal text-[#14261F] outline-none focus:border-[#1B5E43]"
             >
               <option value="">All seasons</option>
               {seasons.map((value) => (
@@ -252,7 +210,7 @@ export default function MatchesPage() {
                 setMatchFormat("");
                 setSeason("");
               }}
-              className="rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-400 transition hover:border-cyan-400/40 hover:text-white"
+              className="rounded-xl border border-[#E3DCCD] px-3 py-2 text-xs text-[#4A6357] transition hover:border-[#1B5E43]/45 hover:text-[#14261F]"
             >
               Clear filters
             </button>
@@ -260,11 +218,11 @@ export default function MatchesPage() {
         </section>
 
         {loading ? (
-          <div className="rounded-2xl border border-white/10 bg-[#111827] p-12 text-center text-slate-400">
+          <div className="rounded-2xl border border-[#E3DCCD] bg-white p-12 text-center text-[#4A6357]">
             Loading matches...
           </div>
         ) : matches.length === 0 ? (
-          <div className="rounded-2xl border border-white/10 bg-[#111827] p-12 text-center text-slate-400">
+          <div className="rounded-2xl border border-[#E3DCCD] bg-white p-12 text-center text-[#4A6357]">
             {filtered
               ? "No matches for that filter."
               : "No matches stored yet. Run the Cricsheet import first."}
@@ -278,7 +236,7 @@ export default function MatchesPage() {
             </div>
 
             <div className="mt-6 flex items-center justify-between gap-4">
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-[#4A6357]">
                 Showing {matches.length} of {total}
               </p>
 
@@ -287,7 +245,7 @@ export default function MatchesPage() {
                   type="button"
                   onClick={loadMore}
                   disabled={loadingMore}
-                  className="rounded-xl border border-cyan-400/30 bg-cyan-400/10 px-4 py-2 text-sm font-medium text-cyan-300 transition hover:bg-cyan-400/20 disabled:opacity-50"
+                  className="rounded-xl border border-[#1B5E43]/35 bg-[#1B5E43]/10 px-4 py-2 text-sm font-medium text-[#1B5E43] transition hover:bg-[#1B5E43]/15 disabled:opacity-50"
                 >
                   {loadingMore ? "Loading..." : "Load more"}
                 </button>

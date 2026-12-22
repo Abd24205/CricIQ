@@ -1,0 +1,3857 @@
+diff --git a/README.md b/README.md
+index 0a0c0ba..e308d79 100644
+--- a/README.md
++++ b/README.md
+@@ -6,6 +6,7 @@ CricIQ is a full-stack cricket analytics application designed to help users expl
+ 
+ ## Features
+ 
++- Overview dashboard led by the latest match and the leading figures in the dataset
+ - Match list, with a full scorecard for every match
+ - Player search and profiles
+ - Batting and bowling statistics
+@@ -34,6 +35,7 @@ Everything is served under `/api/v1`:
+ | Endpoint | What it returns |
+ |---|---|
+ | `GET /dashboard` | Counts read straight from the database |
++| `GET /insights` | Leading run scorers, leading wicket takers and highest team totals, each with the sample behind it |
+ | `GET /matches` | Match list, newest first. Filters: `team_id`, `match_format`, `season`, `limit`, `offset` |
+ | `GET /matches/{id}` | One match with innings totals, batting and bowling scorecards, and the top performer in each innings |
+ | `GET /players/search?q=` | Player search across names, aliases and profiles |
+diff --git a/backend/app/api/v1/insights.py b/backend/app/api/v1/insights.py
+new file mode 100644
+index 0000000..7a15621
+--- /dev/null
++++ b/backend/app/api/v1/insights.py
+@@ -0,0 +1,203 @@
++from fastapi import APIRouter, Depends, Query
++from sqlalchemy import case, func, select
++from sqlalchemy.orm import Session
++
++from app.api.v1.players import get_db
++from app.analytics.bowling import BOWLER_CREDITED_DISMISSALS
++from app.models import Delivery, DeliveryWicket, Innings, Match, Player, Team
++
++
++router = APIRouter(prefix="/insights", tags=["Insights"])
++
++
++def _overs(legal_balls: int) -> str:
++    return f"{legal_balls // 6}.{legal_balls % 6}"
++
++
++@router.get("")
++def insights(
++    limit: int = Query(default=3, ge=1, le=20),
++    db: Session = Depends(get_db),
++):
++    """Leaders straight out of the ball-by-ball data.
++
++    Every figure here is a count or a sum over stored deliveries, and each
++    row carries the sample it rests on so a small sample is visible rather
++    than hidden.
++    """
++
++    # Leading run scorers
++    runs_column = func.sum(Delivery.batter_runs)
++    balls_column = func.sum(
++        case((Delivery.wides == 0, 1), else_=0)
++    )
++
++    batting_rows = db.execute(
++        select(
++            Delivery.batter_id,
++            Player.full_name,
++            runs_column.label("runs"),
++            balls_column.label("balls"),
++            func.count(func.distinct(Delivery.innings_id)).label("innings"),
++        )
++        .join(Player, Player.id == Delivery.batter_id)
++        .group_by(Delivery.batter_id, Player.full_name)
++        .order_by(runs_column.desc(), balls_column.asc())
++        .limit(limit)
++    ).all()
++
++    leading_run_scorers = [
++        {
++            "player_id": player_id,
++            "player_name": name,
++            "runs": runs or 0,
++            "balls": balls or 0,
++            "strike_rate": (
++                round(runs / balls * 100, 2) if runs and balls else 0.0
++            ),
++            "innings": innings,
++        }
++        for player_id, name, runs, balls, innings in batting_rows
++    ]
++
++    # Leading wicket takers: conceded and legal balls come from every ball the
++    # bowler delivered, wickets only from the deliveries that took one.
++    bowling_rows = db.execute(
++        select(
++            Delivery.bowler_id,
++            Player.full_name,
++            func.sum(
++                Delivery.batter_runs + Delivery.wides + Delivery.no_balls
++            ).label("runs_conceded"),
++            func.sum(
++                case((Delivery.is_legal_ball.is_(True), 1), else_=0)
++            ).label("legal_balls"),
++        )
++        .join(Player, Player.id == Delivery.bowler_id)
++        .group_by(Delivery.bowler_id, Player.full_name)
++    ).all()
++
++    wicket_rows = db.execute(
++        select(Delivery.bowler_id, func.count(DeliveryWicket.id))
++        .join(DeliveryWicket, DeliveryWicket.delivery_id == Delivery.id)
++        .where(
++            DeliveryWicket.dismissal_kind.in_(
++                BOWLER_CREDITED_DISMISSALS
++            )
++        )
++        .group_by(Delivery.bowler_id)
++    ).all()
++
++    wickets = {bowler_id: count for bowler_id, count in wicket_rows}
++
++    bowling = sorted(
++        (
++            {
++                "player_id": bowler_id,
++                "player_name": name,
++                "wickets": wickets.get(bowler_id, 0),
++                "runs_conceded": runs_conceded or 0,
++                "legal_balls": legal_balls or 0,
++                "overs": _overs(legal_balls or 0),
++                "economy_rate": (
++                    round((runs_conceded or 0) * 6 / legal_balls, 2)
++                    if legal_balls
++                    else 0.0
++                ),
++            }
++            for bowler_id, name, runs_conceded, legal_balls in bowling_rows
++        ),
++        key=lambda row: (
++            -row["wickets"],
++            row["runs_conceded"],
++            -row["legal_balls"],
++        ),
++    )[:limit]
++
++    # Highest team totals, with the opposition and the match they came in
++    innings_rows = db.execute(
++        select(
++            Innings.id,
++            Innings.match_id,
++            Innings.batting_team_id,
++            Innings.runs_scored,
++            Innings.legal_balls_bowled,
++        )
++        .order_by(
++            Innings.runs_scored.desc(),
++            Innings.legal_balls_bowled.asc(),
++        )
++        .limit(limit)
++    ).all()
++
++    match_ids = [row.match_id for row in innings_rows]
++    match_rows = db.execute(
++        select(Match.id, Match.match_date).where(Match.id.in_(match_ids))
++    ).all() if match_ids else []
++    match_dates = {match_id: date for match_id, date in match_rows}
++
++    match_teams: dict[int, set[int]] = {}
++    if match_ids:
++        for match_id, team_id in db.execute(
++            select(Innings.match_id, Innings.batting_team_id).where(
++                Innings.match_id.in_(match_ids)
++            )
++        ).all():
++            match_teams.setdefault(match_id, set()).add(team_id)
++
++    team_ids = {row.batting_team_id for row in innings_rows}
++    for team_set in match_teams.values():
++        team_ids |= team_set
++    teams = {
++        team.id: team
++        for team in db.execute(
++            select(Team).where(Team.id.in_(team_ids))
++        ).scalars().all()
++    } if team_ids else {}
++
++    innings_ids = [row.id for row in innings_rows]
++    wicket_counts = {
++        innings_id: count
++        for innings_id, count in db.execute(
++            select(Delivery.innings_id, func.count(DeliveryWicket.id))
++            .join(DeliveryWicket, DeliveryWicket.delivery_id == Delivery.id)
++            .where(
++                Delivery.innings_id.in_(innings_ids),
++                DeliveryWicket.dismissal_kind != "retired hurt",
++            )
++            .group_by(Delivery.innings_id)
++        ).all()
++    } if innings_ids else {}
++
++    highest_team_totals = []
++    for row in innings_rows:
++        team = teams.get(row.batting_team_id)
++        other_id = next(
++            (
++                team_id
++                for team_id in match_teams.get(row.match_id, set())
++                if team_id != row.batting_team_id
++            ),
++            None,
++        )
++        other = teams.get(other_id) if other_id else None
++        date = match_dates.get(row.match_id)
++        highest_team_totals.append({
++            "match_id": row.match_id,
++            "team": team.name if team else None,
++            "opponent": other.name if other else None,
++            "runs": row.runs_scored,
++            "wickets": wicket_counts.get(row.id, 0),
++            "legal_balls": row.legal_balls_bowled,
++            "overs": _overs(row.legal_balls_bowled or 0),
++            "date": date.isoformat() if date else None,
++        })
++
++    return {
++        "status": "success",
++        "data": {
++            "leading_run_scorers": leading_run_scorers,
++            "leading_wicket_takers": bowling,
++            "highest_team_totals": highest_team_totals,
++        },
++    }
+diff --git a/backend/app/main.py b/backend/app/main.py
+index f5b0e1f..a1bfed0 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -9,6 +9,7 @@ from app.api.v1.teams import router as teams_router
+ 
+ from app.api.v1.matches import router as matches_router
+ from app.api.v1.dashboard import router as dashboard_router
++from app.api.v1.insights import router as insights_router
+ 
+ app = FastAPI(
+     title="CricIQ API",
+@@ -22,6 +23,7 @@ app.include_router(matchups_router, prefix="/api/v1")
+ app.include_router(teams_router, prefix="/api/v1")
+ app.include_router(matches_router, prefix="/api/v1")
+ app.include_router(dashboard_router, prefix="/api/v1")
++app.include_router(insights_router, prefix="/api/v1")
+ 
+ # CORS configuration
+ app.add_middleware(
+diff --git a/frontend/app/compare/page.tsx b/frontend/app/compare/page.tsx
+index 3185ad9..d0e7c4e 100644
+--- a/frontend/app/compare/page.tsx
++++ b/frontend/app/compare/page.tsx
+@@ -163,12 +163,12 @@ export default function ComparePage() {
+ 
+   function renderMetrics(metrics: typeof METRICS) {
+     return metrics.map((metric) => (
+-      <div key={metric.key} className="border-b border-white/[0.06] py-5 last:border-0">
++      <div key={metric.key} className="border-b border-[#E7E0D3] py-5 last:border-0">
+         <div className="mb-4 flex items-center justify-between">
+-          <span className="text-sm font-semibold text-slate-300">
++          <span className="text-sm font-semibold text-[#33544A]">
+             {metric.label}
+           </span>
+-          <span className="text-[10px] uppercase tracking-wider text-slate-500">
++          <span className="text-[10px] uppercase tracking-wider text-[#4A6357]">
+             {metric.higher ? "Higher is better" : "Lower is better"}
+           </span>
+         </div>
+@@ -186,26 +186,26 @@ export default function ComparePage() {
+             return (
+               <div key={player.player_id} className="min-w-0">
+                 <div className="mb-2 flex items-center justify-between gap-2">
+-                  <span className="truncate text-xs text-slate-400">
++                  <span className="truncate text-xs text-[#4A6357]">
+                     {player.player_name}
+                   </span>
+                   <span
+                     className={`shrink-0 text-sm font-bold ${
+                       best === player.player_id
+-                        ? "text-emerald-400"
+-                        : "text-white"
++                        ? "text-[#A84A22]"
++                        : "text-[#14261F]"
+                     }`}
+                   >
+                     {formatValue(value, metric.key)}
+                   </span>
+                 </div>
+ 
+-                <div className="h-2 overflow-hidden rounded-full bg-white/[0.07]">
++                <div className="h-2 overflow-hidden rounded-full bg-[#F2EDE3]">
+                   <div
+                     className={`h-full rounded-full transition-all duration-500 ${
+                       best === player.player_id
+-                        ? "bg-emerald-400"
+-                        : "bg-blue-500"
++                        ? "bg-[#A84A22]"
++                        : "bg-[#1B5E43]"
+                     }`}
+                     style={{ width: `${metricBarWidth(value, metric)}%` }}
+                   />
+@@ -219,29 +219,29 @@ export default function ComparePage() {
+   }
+ 
+   return (
+-    <main className="min-h-screen bg-[#080d18] text-white">
++    <main className="min-h-screen bg-[#F7F4EE] text-[#14261F]">
+       <div className="mx-auto max-w-7xl px-5 py-8 md:px-8">
+         <header className="mb-10 flex flex-wrap items-center justify-between gap-4">
+           <div>
+-            <Link href="/" className="text-sm text-blue-400 hover:text-blue-300">
++            <Link href="/" className="text-sm text-[#1B5E43] hover:text-[#17553C]">
+               ← Back to Dashboard
+             </Link>
+-            <h1 className="mt-4 text-3xl font-bold tracking-tight">
++            <h1 className="font-serif mt-4 text-3xl font-bold tracking-tight">
+               Player Comparison
+             </h1>
+-            <p className="mt-2 text-sm text-slate-400">
++            <p className="mt-2 text-sm text-[#4A6357]">
+               Compare cricket players across batting and bowling performance.
+             </p>
+           </div>
+-          <div className="rounded-xl border border-blue-400/20 bg-blue-400/10 px-4 py-2 text-sm font-semibold text-blue-300">
++          <div className="rounded-xl border border-[#1B5E43]/20 bg-[#1B5E43]/10 px-4 py-2 text-sm font-semibold text-[#1B5E43]">
+             CricIQ Intelligence
+           </div>
+         </header>
+ 
+-        <section className="mb-8 rounded-2xl border border-white/[0.08] bg-[#111827] p-6">
++        <section className="mb-8 rounded-2xl border border-[#E7E0D3] bg-white p-6">
+           <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+             <h2 className="text-lg font-bold">Select Players</h2>
+-            <span className="text-xs text-slate-400">
++            <span className="text-xs text-[#4A6357]">
+               {selectedPlayers.length}/4 selected · Minimum 2
+             </span>
+           </div>
+@@ -252,13 +252,13 @@ export default function ComparePage() {
+                 value={query}
+                 onChange={(event) => setQuery(event.target.value)}
+                 placeholder="Search player by name..."
+-                className="w-full rounded-xl border border-white/10 bg-[#080d18] px-4 py-3 text-sm outline-none transition focus:border-blue-500"
++                className="w-full rounded-xl border border-[#E3DCCD] bg-[#F7F4EE] px-4 py-3 text-sm outline-none transition focus:border-[#1B5E43]"
+               />
+ 
+               {query.trim().length >= 2 && (
+-                <div className="absolute z-20 mt-2 max-h-64 w-full overflow-y-auto rounded-xl border border-white/10 bg-[#172033] shadow-2xl">
++                <div className="absolute z-20 mt-2 max-h-64 w-full overflow-y-auto rounded-xl border border-[#E3DCCD] bg-[#FBF8F2] shadow-2xl">
+                   {searching ? (
+-                    <p className="p-4 text-sm text-slate-400">Searching...</p>
++                    <p className="p-4 text-sm text-[#4A6357]">Searching...</p>
+                   ) : searchResults.length > 0 ? (
+                     searchResults.map((player) => (
+                       <button
+@@ -268,21 +268,21 @@ export default function ComparePage() {
+                           selectedPlayers.some((item) => item.id === player.id) ||
+                           selectedPlayers.length >= 4
+                         }
+-                        className="flex w-full items-center justify-between border-b border-white/[0.05] px-4 py-3 text-left text-sm transition hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-40"
++                        className="flex w-full items-center justify-between border-b border-[#EDE7DA] px-4 py-3 text-left text-sm transition hover:bg-[#F2EDE3] disabled:cursor-not-allowed disabled:opacity-40"
+                       >
+                         <span>
+                           <span className="block font-semibold">
+                             {player.display_name || player.full_name}
+                           </span>
+-                          <span className="text-xs text-slate-400">
++                          <span className="text-xs text-[#4A6357]">
+                             {player.country || "Country unavailable"}
+                           </span>
+                         </span>
+-                        <span className="text-blue-400">+ Add</span>
++                        <span className="text-[#1B5E43]">+ Add</span>
+                       </button>
+                     ))
+                   ) : (
+-                    <p className="p-4 text-sm text-slate-400">
++                    <p className="p-4 text-sm text-[#4A6357]">
+                       No players found.
+                     </p>
+                   )}
+@@ -296,7 +296,7 @@ export default function ComparePage() {
+                 setMatchFormat(event.target.value);
+                 setComparison([]);
+               }}
+-              className="rounded-xl border border-white/10 bg-[#080d18] px-4 py-3 text-sm outline-none focus:border-blue-500"
++              className="rounded-xl border border-[#E3DCCD] bg-[#F7F4EE] px-4 py-3 text-sm outline-none focus:border-[#1B5E43]"
+             >
+               {FORMATS.map((format) => (
+                 <option key={format} value={format}>
+@@ -310,20 +310,20 @@ export default function ComparePage() {
+             {selectedPlayers.map((player) => (
+               <div
+                 key={player.id}
+-                className="flex items-center justify-between rounded-xl border border-blue-400/20 bg-blue-400/[0.06] p-4"
++                className="flex items-center justify-between rounded-xl border border-[#1B5E43]/20 bg-[#1B5E43]/[0.06] p-4"
+               >
+                 <div className="min-w-0">
+                   <p className="truncate text-sm font-semibold">
+                     {player.display_name || player.full_name}
+                   </p>
+-                  <p className="text-xs text-slate-400">
++                  <p className="text-xs text-[#4A6357]">
+                     {player.country || "Player"}
+                   </p>
+                 </div>
+                 <button
+                   onClick={() => removePlayer(player.id)}
+                   aria-label={`Remove ${player.full_name}`}
+-                  className="ml-2 text-lg text-slate-400 hover:text-red-400"
++                  className="ml-2 text-lg text-[#4A6357] hover:text-[#9B2C2C]"
+                 >
+                   ×
+                 </button>
+@@ -332,7 +332,7 @@ export default function ComparePage() {
+           </div>
+ 
+           {selectedPlayers.length === 0 && (
+-            <p className="mb-5 rounded-xl border border-dashed border-white/10 p-6 text-center text-sm text-slate-500">
++            <p className="mb-5 rounded-xl border border-dashed border-[#E3DCCD] p-6 text-center text-sm text-[#4A6357]">
+               Search and add at least two players to begin.
+             </p>
+           )}
+@@ -340,22 +340,22 @@ export default function ComparePage() {
+           <button
+             onClick={runComparison}
+             disabled={selectedPlayers.length < 2 || loading}
+-            className="rounded-xl bg-blue-600 px-6 py-3 text-sm font-bold transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-40"
++            className="rounded-xl bg-[#1B5E43] px-6 py-3 text-sm font-bold transition hover:bg-[#1B5E43] disabled:cursor-not-allowed disabled:opacity-40"
+           >
+             {loading ? "Comparing..." : "Compare Players →"}
+           </button>
+ 
+           {error && (
+-            <p className="mt-4 text-sm text-red-400">{error}</p>
++            <p className="mt-4 text-sm text-[#9B2C2C]">{error}</p>
+           )}
+         </section>
+ 
+         {comparison.length > 0 && (
+           <>
+-            <section className="mb-8 rounded-2xl border border-white/[0.08] bg-[#111827] p-6">
++            <section className="mb-8 rounded-2xl border border-[#E7E0D3] bg-white p-6">
+               <div className="mb-6">
+-                <h2 className="text-xl font-bold">Comparison Overview</h2>
+-                <p className="mt-1 text-xs text-slate-400">
++                <h2 className="font-serif text-xl font-bold">Comparison Overview</h2>
++                <p className="mt-1 text-xs text-[#4A6357]">
+                   {matchFormat} statistics · Current CricIQ data coverage
+                 </p>
+               </div>
+@@ -370,19 +370,19 @@ export default function ComparePage() {
+                   <Link
+                     key={player.player_id}
+                     href={`/players/${player.player_id}`}
+-                    className="rounded-xl border border-white/[0.07] bg-white/[0.03] p-4 transition hover:border-blue-400/40"
++                    className="rounded-xl border border-[#E3DCCD] bg-[#FBF8F2] p-4 transition hover:border-[#1B5E43]/40"
+                   >
+                     <p className="truncate text-base font-bold">
+                       {player.player_name}
+                     </p>
+-                    <p className="mt-3 text-xs text-slate-400">Batting runs</p>
+-                    <p className="text-2xl font-bold text-blue-400">
++                    <p className="mt-3 text-xs text-[#4A6357]">Batting runs</p>
++                    <p className="text-2xl font-bold text-[#1B5E43]">
+                       {player.batting.runs.toLocaleString("en-IN")}
+                     </p>
+-                    <p className="mt-2 text-xs text-slate-400">
++                    <p className="mt-2 text-xs text-[#4A6357]">
+                       Average: {formatValue(player.batting.batting_average, "average")}
+                     </p>
+-                    <p className="text-xs text-slate-400">
++                    <p className="text-xs text-[#4A6357]">
+                       Strike rate: {formatValue(player.batting.strike_rate, "rate")}
+                     </p>
+                   </Link>
+@@ -390,23 +390,23 @@ export default function ComparePage() {
+               </div>
+             </section>
+ 
+-            <section className="mb-8 rounded-2xl border border-white/[0.08] bg-[#111827] p-6">
+-              <h2 className="mb-2 text-xl font-bold">Batting Comparison</h2>
+-              <p className="mb-5 text-xs text-slate-400">
++            <section className="mb-8 rounded-2xl border border-[#E7E0D3] bg-white p-6">
++              <h2 className="font-serif mb-2 text-xl font-bold">Batting Comparison</h2>
++              <p className="mb-5 text-xs text-[#4A6357]">
+                 Green highlights indicate the strongest value among selected players.
+               </p>
+               {renderMetrics(battingMetrics)}
+             </section>
+ 
+-            <section className="mb-8 rounded-2xl border border-white/[0.08] bg-[#111827] p-6">
+-              <h2 className="mb-2 text-xl font-bold">Bowling Comparison</h2>
+-              <p className="mb-5 text-xs text-slate-400">
++            <section className="mb-8 rounded-2xl border border-[#E7E0D3] bg-white p-6">
++              <h2 className="font-serif mb-2 text-xl font-bold">Bowling Comparison</h2>
++              <p className="mb-5 text-xs text-[#4A6357]">
+                 Players with insufficient bowling data may have unavailable averages.
+               </p>
+               {renderMetrics(bowlingMetrics)}
+             </section>
+ 
+-            <p className="mb-8 text-xs leading-6 text-slate-500">
++            <p className="mb-8 text-xs leading-6 text-[#4A6357]">
+               Data coverage: These statistics currently reflect CricIQ&apos;s
+               ingested IPL ball-by-ball dataset. They are not complete career
+               records across all T20 competitions. Bowling comparisons should
+diff --git a/frontend/app/globals.css b/frontend/app/globals.css
+index a2dc41e..78793a7 100644
+--- a/frontend/app/globals.css
++++ b/frontend/app/globals.css
+@@ -1,8 +1,8 @@
+ @import "tailwindcss";
+ 
+ :root {
+-  --background: #ffffff;
+-  --foreground: #171717;
++  --background: #f7f4ee;
++  --foreground: #14261f;
+ }
+ 
+ @theme inline {
+@@ -12,15 +12,8 @@
+   --font-mono: var(--font-geist-mono);
+ }
+ 
+-@media (prefers-color-scheme: dark) {
+-  :root {
+-    --background: #0a0a0a;
+-    --foreground: #ededed;
+-  }
+-}
+-
+ body {
+   background: var(--background);
+   color: var(--foreground);
+-  font-family: Arial, Helvetica, sans-serif;
++  font-family: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+ }
+diff --git a/frontend/app/layout.tsx b/frontend/app/layout.tsx
+index 02024e1..0b2d646 100644
+--- a/frontend/app/layout.tsx
++++ b/frontend/app/layout.tsx
+@@ -13,8 +13,9 @@ const geistMono = Geist_Mono({
+ });
+ 
+ export const metadata: Metadata = {
+-  title: "Create Next App",
+-  description: "Generated by create next app",
++  title: "CricIQ · Cricket analytics",
++  description:
++    "Cricket analytics built on Cricsheet ball-by-ball data: matches, scorecards, players and matchups.",
+ };
+ 
+ export default function RootLayout({ children }: LayoutProps<"/">) {
+@@ -23,10 +24,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
+       lang="en"
+       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
+     >
+-      <body
+-      className="min-h-full flex flex-col"
+-      suppressHydrationWarning
+-      >
++      <body className="flex min-h-full flex-col" suppressHydrationWarning>
+         {children}
+         </body>
+     </html>
+diff --git a/frontend/app/matches/[matchId]/page.tsx b/frontend/app/matches/[matchId]/page.tsx
+index 5c57c41..282b3cf 100644
+--- a/frontend/app/matches/[matchId]/page.tsx
++++ b/frontend/app/matches/[matchId]/page.tsx
+@@ -9,61 +9,17 @@ import {
+   type MatchDetail,
+   type MatchInningsDetail,
+ } from "@/lib/api";
+-
+-function formatDate(value: string | null) {
+-  if (!value) return "Date unknown";
+-  const date = new Date(`${value}T00:00:00`);
+-  if (Number.isNaN(date.getTime())) return value;
+-  return date.toLocaleDateString("en-IN", {
+-    day: "numeric",
+-    month: "short",
+-    year: "numeric",
+-  });
+-}
+-
+-function teamName(innings: MatchInningsDetail) {
+-  return innings.team?.short_name ?? innings.team?.name ?? "Unknown";
+-}
+-
+-function resultLabel(match: MatchDetail) {
+-  if (!match.winner) return "No result recorded";
+-
+-  if (match.innings.length === 2) {
+-    const [first, second] = match.innings;
+-    const wonBattingSecond = second.team?.id === match.winner.id;
+-
+-    if (wonBattingSecond) {
+-      const wicketsInHand = 10 - second.wickets;
+-      if (wicketsInHand > 0) {
+-        return `${match.winner.name} won by ${wicketsInHand} wicket${
+-          wicketsInHand === 1 ? "" : "s"
+-        }`;
+-      }
+-      return `${match.winner.name} won`;
+-    }
+-
+-    if (first.team?.id === match.winner.id) {
+-      const margin = first.runs - second.runs;
+-      if (margin > 0) {
+-        return `${match.winner.name} won by ${margin} run${
+-          margin === 1 ? "" : "s"
+-        }`;
+-      }
+-    }
+-  }
+-
+-  return `${match.winner.name} won`;
+-}
++import { formatDate, resultLabel, teamName } from "@/lib/format";
+ 
+ function InningsCard({ innings }: { innings: MatchInningsDetail }) {
+   return (
+-    <section className="rounded-2xl border border-white/10 bg-[#111827] p-5 md:p-6">
+-      <div className="flex flex-wrap items-baseline justify-between gap-3 border-b border-white/[0.06] pb-4">
++    <section className="rounded-2xl border border-[#E3DCCD] bg-white p-5 md:p-6">
++      <div className="flex flex-wrap items-baseline justify-between gap-3 border-b border-[#E7E0D3] pb-4">
+         <div>
+-          <h2 className="text-xl font-bold">
++          <h2 className="font-serif text-xl font-bold">
+             {innings.team?.name ?? "Unknown team"}
+           </h2>
+-          <p className="mt-1 text-xs uppercase tracking-wider text-slate-500">
++          <p className="mt-1 text-xs uppercase tracking-wider text-[#4A6357]">
+             Innings {innings.number}
+             {innings.target_runs ? ` · Target ${innings.target_runs}` : ""}
+           </p>
+@@ -71,28 +27,28 @@ function InningsCard({ innings }: { innings: MatchInningsDetail }) {
+ 
+         <p className="text-2xl font-bold tabular-nums">
+           {innings.runs}/{innings.wickets}
+-          <span className="ml-2 text-sm font-normal text-slate-500">
++          <span className="ml-2 text-sm font-normal text-[#4A6357]">
+             ({innings.overs} ov)
+           </span>
+         </p>
+       </div>
+ 
+       {innings.batting.length === 0 && innings.bowling.length === 0 ? (
+-        <p className="py-8 text-center text-sm text-slate-500">
++        <p className="py-8 text-center text-sm text-[#4A6357]">
+           No ball-by-ball data stored for this innings.
+         </p>
+       ) : (
+         <>
+           <div className="mt-4 flex flex-wrap gap-3">
+             {innings.top_batter && (
+-              <div className="rounded-xl border border-cyan-400/20 bg-cyan-400/[0.07] px-4 py-3">
+-                <p className="text-[10px] uppercase tracking-wider text-cyan-300">
++              <div className="rounded-xl border border-[#1B5E43]/25 bg-[#1B5E43]/[0.07] px-4 py-3">
++                <p className="text-[10px] uppercase tracking-wider text-[#1B5E43]">
+                   Top scorer
+                 </p>
+-                <p className="mt-1 text-sm font-semibold text-white">
++                <p className="mt-1 text-sm font-semibold text-[#14261F]">
+                   {innings.top_batter.player_name}
+                 </p>
+-                <p className="text-xs text-slate-400 tabular-nums">
++                <p className="text-xs text-[#4A6357] tabular-nums">
+                   {innings.top_batter.runs} ({innings.top_batter.balls}) · SR{" "}
+                   {innings.top_batter.strike_rate}
+                 </p>
+@@ -100,14 +56,14 @@ function InningsCard({ innings }: { innings: MatchInningsDetail }) {
+             )}
+ 
+             {innings.top_bowler && (
+-              <div className="rounded-xl border border-emerald-400/20 bg-emerald-400/[0.07] px-4 py-3">
+-                <p className="text-[10px] uppercase tracking-wider text-emerald-300">
++              <div className="rounded-xl border border-[#E3DCCD] bg-[#FBF8F2] px-4 py-3">
++                <p className="text-[10px] uppercase tracking-wider text-[#A84A22]">
+                   Top bowler
+                 </p>
+-                <p className="mt-1 text-sm font-semibold text-white">
++                <p className="mt-1 text-sm font-semibold text-[#14261F]">
+                   {innings.top_bowler.player_name}
+                 </p>
+-                <p className="text-xs text-slate-400 tabular-nums">
++                <p className="text-xs text-[#4A6357] tabular-nums">
+                   {innings.top_bowler.wickets}/{innings.top_bowler.runs_conceded}{" "}
+                   · {innings.top_bowler.overs} ov · Econ{" "}
+                   {innings.top_bowler.economy_rate}
+@@ -117,27 +73,27 @@ function InningsCard({ innings }: { innings: MatchInningsDetail }) {
+           </div>
+ 
+           <div className="mt-6 space-y-3 md:hidden">
+-            <p className="text-[10px] uppercase tracking-wider text-slate-500">
++            <p className="text-[10px] uppercase tracking-wider text-[#4A6357]">
+               Batting
+             </p>
+ 
+             {innings.batting.map((batter) => (
+               <div
+                 key={batter.player_id}
+-                className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2"
++                className="rounded-xl border border-[#E7E0D3] bg-[#FBF8F2] px-3 py-2"
+               >
+                 <div className="flex items-baseline justify-between gap-3">
+-                  <p className="text-sm font-medium text-white">
++                  <p className="text-sm font-medium text-[#14261F]">
+                     {batter.player_name}
+                   </p>
+-                  <p className="shrink-0 text-sm font-semibold tabular-nums text-white">
++                  <p className="shrink-0 text-sm font-semibold tabular-nums text-[#14261F]">
+                     {batter.runs}
+-                    <span className="ml-1 text-xs font-normal text-slate-500">
++                    <span className="ml-1 text-xs font-normal text-[#4A6357]">
+                       ({batter.balls})
+                     </span>
+                   </p>
+                 </div>
+-                <p className="mt-1 text-[11px] text-slate-500">
++                <p className="mt-1 text-[11px] text-[#4A6357]">
+                   {batter.dismissal ?? "not out"} · 4s {batter.fours} · 6s{" "}
+                   {batter.sixes} · SR {batter.strike_rate}
+                 </p>
+@@ -148,7 +104,7 @@ function InningsCard({ innings }: { innings: MatchInningsDetail }) {
+           <div className="mt-6 hidden overflow-x-auto md:block">
+             <table className="w-full min-w-[640px] text-left text-sm">
+               <thead>
+-                <tr className="border-b border-white/[0.07] text-xs text-slate-500">
++                <tr className="border-b border-[#E3DCCD] text-xs text-[#4A6357]">
+                   <th className="pb-3 font-medium">BATTER</th>
+                   <th className="w-[38%] pb-3 font-medium">DISMISSAL</th>
+                   <th className="whitespace-nowrap pb-3 text-right font-medium">R</th>
+@@ -163,27 +119,27 @@ function InningsCard({ innings }: { innings: MatchInningsDetail }) {
+                 {innings.batting.map((batter) => (
+                   <tr
+                     key={batter.player_id}
+-                    className="border-b border-white/[0.04] last:border-0"
++                    className="border-b border-[#EDE7DA] last:border-0"
+                   >
+-                    <td className="py-3 font-medium text-white">
++                    <td className="py-3 font-medium text-[#14261F]">
+                       {batter.player_name}
+                     </td>
+-                    <td className="py-3 text-xs text-slate-500">
++                    <td className="py-3 text-xs text-[#4A6357]">
+                       {batter.dismissal ?? "not out"}
+                     </td>
+                     <td className="whitespace-nowrap py-3 text-right font-semibold tabular-nums">
+                       {batter.runs}
+                     </td>
+-                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-slate-400">
++                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-[#4A6357]">
+                       {batter.balls}
+                     </td>
+-                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-slate-400">
++                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-[#4A6357]">
+                       {batter.fours}
+                     </td>
+-                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-slate-400">
++                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-[#4A6357]">
+                       {batter.sixes}
+                     </td>
+-                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-slate-400">
++                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-[#4A6357]">
+                       {batter.strike_rate}
+                     </td>
+                   </tr>
+@@ -193,27 +149,27 @@ function InningsCard({ innings }: { innings: MatchInningsDetail }) {
+           </div>
+ 
+           <div className="mt-8 space-y-3 md:hidden">
+-            <p className="text-[10px] uppercase tracking-wider text-slate-500">
++            <p className="text-[10px] uppercase tracking-wider text-[#4A6357]">
+               Bowling
+             </p>
+ 
+             {innings.bowling.map((bowler) => (
+               <div
+                 key={bowler.player_id}
+-                className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2"
++                className="rounded-xl border border-[#E7E0D3] bg-[#FBF8F2] px-3 py-2"
+               >
+                 <div className="flex items-baseline justify-between gap-3">
+-                  <p className="text-sm font-medium text-white">
++                  <p className="text-sm font-medium text-[#14261F]">
+                     {bowler.player_name}
+                   </p>
+-                  <p className="shrink-0 text-sm font-semibold tabular-nums text-white">
++                  <p className="shrink-0 text-sm font-semibold tabular-nums text-[#14261F]">
+                     {bowler.wickets}/{bowler.runs_conceded}
+-                    <span className="ml-1 text-xs font-normal text-slate-500">
++                    <span className="ml-1 text-xs font-normal text-[#4A6357]">
+                       ({bowler.overs} ov)
+                     </span>
+                   </p>
+                 </div>
+-                <p className="mt-1 text-[11px] text-slate-500">
++                <p className="mt-1 text-[11px] text-[#4A6357]">
+                   Econ {bowler.economy_rate} · {bowler.dot_balls} dots
+                 </p>
+               </div>
+@@ -223,7 +179,7 @@ function InningsCard({ innings }: { innings: MatchInningsDetail }) {
+           <div className="mt-8 hidden overflow-x-auto md:block">
+             <table className="w-full min-w-[560px] text-left text-sm">
+               <thead>
+-                <tr className="border-b border-white/[0.07] text-xs text-slate-500">
++                <tr className="border-b border-[#E3DCCD] text-xs text-[#4A6357]">
+                   <th className="pb-3 font-medium">BOWLER</th>
+                   <th className="whitespace-nowrap pb-3 text-right font-medium">O</th>
+                   <th className="whitespace-nowrap pb-3 text-right font-medium">R</th>
+@@ -237,24 +193,24 @@ function InningsCard({ innings }: { innings: MatchInningsDetail }) {
+                 {innings.bowling.map((bowler) => (
+                   <tr
+                     key={bowler.player_id}
+-                    className="border-b border-white/[0.04] last:border-0"
++                    className="border-b border-[#EDE7DA] last:border-0"
+                   >
+-                    <td className="py-3 font-medium text-white">
++                    <td className="py-3 font-medium text-[#14261F]">
+                       {bowler.player_name}
+                     </td>
+-                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-slate-400">
++                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-[#4A6357]">
+                       {bowler.overs}
+                     </td>
+-                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-slate-400">
++                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-[#4A6357]">
+                       {bowler.runs_conceded}
+                     </td>
+                     <td className="whitespace-nowrap py-3 text-right font-semibold tabular-nums">
+                       {bowler.wickets}
+                     </td>
+-                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-slate-400">
++                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-[#4A6357]">
+                       {bowler.economy_rate}
+                     </td>
+-                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-slate-400">
++                    <td className="whitespace-nowrap py-3 text-right tabular-nums text-[#4A6357]">
+                       {bowler.dot_balls}
+                     </td>
+                   </tr>
+@@ -263,7 +219,7 @@ function InningsCard({ innings }: { innings: MatchInningsDetail }) {
+             </table>
+           </div>
+ 
+-          <p className="mt-4 text-[11px] text-slate-600">
++          <p className="mt-4 text-[11px] text-[#4A6357]">
+             Balls faced exclude wides. Runs conceded are batter runs plus wides
+             and no-balls. Retired hurt is not counted as a wicket.
+           </p>
+@@ -316,39 +272,39 @@ function MatchView() {
+   const second = match?.innings[1];
+ 
+   return (
+-    <main className="min-h-screen bg-[#080d18] text-white">
++    <main className="min-h-screen bg-[#F7F4EE] text-[#14261F]">
+       <div className="mx-auto max-w-6xl px-5 py-10">
+-        <Link href="/matches" className="text-sm text-slate-400 hover:text-white">
++        <Link href="/matches" className="text-sm text-[#4A6357] hover:text-[#14261F]">
+           ← All matches
+         </Link>
+ 
+         {error && (
+-          <div className="mt-6 rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-300">
++          <div className="mt-6 rounded-xl border border-[#9B2C2C]/30 bg-[#9B2C2C]/[0.07] p-4 text-sm text-[#9B2C2C]">
+             {error}
+           </div>
+         )}
+ 
+         {loading && (
+-          <div className="mt-6 rounded-2xl border border-white/10 bg-[#111827] p-12 text-center text-slate-400">
++          <div className="mt-6 rounded-2xl border border-[#E3DCCD] bg-white p-12 text-center text-[#4A6357]">
+             Loading match...
+           </div>
+         )}
+ 
+         {match && (
+           <>
+-            <header className="mt-6 rounded-2xl border border-white/10 bg-[#111827] p-6">
+-              <p className="text-xs uppercase tracking-[0.25em] text-cyan-400">
++            <header className="mt-6 rounded-2xl border border-[#E3DCCD] bg-white p-6">
++              <p className="text-xs uppercase tracking-[0.25em] text-[#1B5E43]">
+                 {[match.competition, match.format, match.season]
+                   .filter(Boolean)
+                   .join(" · ")}
+               </p>
+ 
+-              <h1 className="mt-3 text-3xl font-bold tracking-tight md:text-4xl">
++              <h1 className="font-serif mt-3 text-3xl font-bold tracking-tight md:text-4xl">
+                 {first ? teamName(first) : "Match"}
+                 {second ? ` vs ${teamName(second)}` : ""}
+               </h1>
+ 
+-              <p className="mt-2 text-sm text-slate-400">
++              <p className="mt-2 text-sm text-[#4A6357]">
+                 {formatDate(match.date)}
+                 {match.venue
+                   ? ` · ${match.venue.name}${
+@@ -358,12 +314,12 @@ function MatchView() {
+               </p>
+ 
+               <div className="mt-5 flex flex-wrap items-center gap-3">
+-                <span className="rounded-xl border border-emerald-400/20 bg-emerald-400/[0.07] px-4 py-2 text-sm text-emerald-300">
++                <span className="rounded-xl border border-[#A84A22]/25 bg-[#A84A22]/[0.08] px-4 py-2 text-sm text-[#A84A22]">
+                   {resultLabel(match)}
+                 </span>
+ 
+                 {match.toss_winner && (
+-                  <span className="rounded-xl border border-white/10 px-4 py-2 text-xs text-slate-400">
++                  <span className="rounded-xl border border-[#E3DCCD] px-4 py-2 text-xs text-[#4A6357]">
+                     Toss: {match.toss_winner.name}
+                     {match.toss_decision
+                       ? `, chose to ${match.toss_decision}`
+@@ -380,7 +336,7 @@ function MatchView() {
+             </div>
+ 
+             {match.innings.length === 0 && (
+-              <div className="mt-6 rounded-2xl border border-white/10 bg-[#111827] p-12 text-center text-slate-400">
++              <div className="mt-6 rounded-2xl border border-[#E3DCCD] bg-white p-12 text-center text-[#4A6357]">
+                 No innings stored for this match yet.
+               </div>
+             )}
+@@ -395,9 +351,9 @@ export default function MatchPage() {
+   return (
+     <Suspense
+       fallback={
+-        <main className="min-h-screen bg-[#080d18] px-5 py-12 text-white">
++        <main className="min-h-screen bg-[#F7F4EE] px-5 py-12 text-[#14261F]">
+           <div className="mx-auto max-w-6xl">
+-            <p className="animate-pulse text-slate-400">Loading match...</p>
++            <p className="animate-pulse text-[#4A6357]">Loading match...</p>
+           </div>
+         </main>
+       }
+diff --git a/frontend/app/matches/page.tsx b/frontend/app/matches/page.tsx
+index 6a4336d..94e4401 100644
+--- a/frontend/app/matches/page.tsx
++++ b/frontend/app/matches/page.tsx
+@@ -4,52 +4,10 @@ import { useEffect, useState } from "react";
+ import Link from "next/link";
+ 
+ import { getMatches, type MatchListItem } from "@/lib/api";
++import { formatDate, resultLabel } from "@/lib/format";
+ 
+ const PAGE_SIZE = 20;
+ 
+-function formatDate(value: string | null) {
+-  if (!value) return "Date unknown";
+-  const date = new Date(`${value}T00:00:00`);
+-  if (Number.isNaN(date.getTime())) return value;
+-  return date.toLocaleDateString("en-IN", {
+-    day: "numeric",
+-    month: "short",
+-    year: "numeric",
+-  });
+-}
+-
+-function resultLabel(match: MatchListItem) {
+-  if (!match.winner) return "No result recorded";
+-
+-  // With two innings the margin can be worked out from the totals we store:
+-  // a successful chase is won by the wickets left, otherwise by the run gap.
+-  if (match.innings.length === 2) {
+-    const [first, second] = match.innings;
+-    const wonBattingSecond = second.team?.id === match.winner.id;
+-
+-    if (wonBattingSecond) {
+-      const wicketsInHand = 10 - second.wickets;
+-      if (wicketsInHand > 0) {
+-        return `${match.winner.name} won by ${wicketsInHand} wicket${
+-          wicketsInHand === 1 ? "" : "s"
+-        }`;
+-      }
+-      return `${match.winner.name} won`;
+-    }
+-
+-    if (first.team?.id === match.winner.id) {
+-      const margin = first.runs - second.runs;
+-      if (margin > 0) {
+-        return `${match.winner.name} won by ${margin} run${
+-          margin === 1 ? "" : "s"
+-        }`;
+-      }
+-    }
+-  }
+-
+-  return `${match.winner.name} won`;
+-}
+-
+ function MatchRow({ match }: { match: MatchListItem }) {
+   const details = [match.competition, match.venue?.name, match.venue?.city]
+     .filter(Boolean)
+@@ -58,22 +16,22 @@ function MatchRow({ match }: { match: MatchListItem }) {
+   return (
+     <Link
+       href={`/matches/${match.id}`}
+-      className="block rounded-2xl border border-white/10 bg-[#111827] p-5 transition hover:border-cyan-400/40 hover:bg-[#132033]"
++      className="block rounded-2xl border border-[#E3DCCD] bg-white p-5 transition hover:border-[#1B5E43]/45 hover:bg-[#FBF8F2]"
+     >
+       <div className="flex flex-wrap items-start justify-between gap-5">
+         <div className="min-w-0">
+-          <p className="text-xs uppercase tracking-wider text-slate-500">
++          <p className="text-xs uppercase tracking-wider text-[#4A6357]">
+             {formatDate(match.date)}
+             {match.format ? ` · ${match.format}` : ""}
+           </p>
+           {details && (
+-            <p className="mt-1 truncate text-xs text-slate-600">{details}</p>
++            <p className="mt-1 truncate text-xs text-[#4A6357]">{details}</p>
+           )}
+         </div>
+ 
+         <div className="flex min-w-[220px] flex-col gap-1">
+           {match.innings.length === 0 && (
+-            <p className="text-xs text-slate-500">
++            <p className="text-xs text-[#4A6357]">
+               No innings stored for this match
+             </p>
+           )}
+@@ -83,14 +41,14 @@ function MatchRow({ match }: { match: MatchListItem }) {
+               key={innings.number}
+               className="flex items-baseline justify-between gap-4 text-sm"
+             >
+-              <span className="truncate text-slate-200">
++              <span className="truncate text-[#1F3A30]">
+                 {innings.team?.short_name ?? innings.team?.name ?? "Unknown"}
+               </span>
+               <span className="shrink-0 tabular-nums">
+-                <span className="font-semibold text-white">
++                <span className="font-semibold text-[#14261F]">
+                   {innings.runs}/{innings.wickets}
+                 </span>
+-                <span className="ml-2 text-xs text-slate-500">
++                <span className="ml-2 text-xs text-[#4A6357]">
+                   ({innings.overs})
+                 </span>
+               </span>
+@@ -99,9 +57,9 @@ function MatchRow({ match }: { match: MatchListItem }) {
+         </div>
+       </div>
+ 
+-      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-3">
+-        <span className="text-xs text-emerald-400">{resultLabel(match)}</span>
+-        <span className="text-xs text-cyan-400">Open match →</span>
++      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-[#E7E0D3] pt-3">
++        <span className="text-xs text-[#A84A22]">{resultLabel(match)}</span>
++        <span className="text-xs text-[#1B5E43]">Open match →</span>
+       </div>
+     </Link>
+   );
+@@ -174,29 +132,29 @@ export default function MatchesPage() {
+   const filtered = Boolean(matchFormat || season);
+ 
+   return (
+-    <main className="min-h-screen bg-[#080d18] text-white">
++    <main className="min-h-screen bg-[#F7F4EE] text-[#14261F]">
+       <div className="mx-auto max-w-7xl px-5 py-10">
+         <div className="mb-8">
+-          <Link href="/" className="text-sm text-slate-400 hover:text-white">
++          <Link href="/" className="text-sm text-[#4A6357] hover:text-[#14261F]">
+             ← Back to Dashboard
+           </Link>
+ 
+           <div className="mt-6 flex flex-col justify-between gap-4 md:flex-row md:items-end">
+             <div>
+-              <p className="text-sm font-semibold uppercase tracking-[0.25em] text-cyan-400">
++              <p className="text-sm font-semibold uppercase tracking-[0.25em] text-[#1B5E43]">
+                 CricIQ Analytics
+               </p>
+-              <h1 className="mt-2 text-4xl font-bold tracking-tight md:text-5xl">
++              <h1 className="font-serif mt-2 text-4xl font-bold tracking-tight md:text-5xl">
+                 Matches
+               </h1>
+-              <p className="mt-3 text-slate-400">
++              <p className="mt-3 text-[#4A6357]">
+                 Every match in the database, newest first. Open one for the
+                 full scorecard.
+               </p>
+             </div>
+ 
+-            <div className="rounded-xl border border-cyan-400/20 bg-cyan-400/10 px-4 py-3">
+-              <p className="text-xs uppercase tracking-wider text-cyan-300">
++            <div className="rounded-xl border border-[#1B5E43]/25 bg-[#1B5E43]/10 px-4 py-3">
++              <p className="text-xs uppercase tracking-wider text-[#1B5E43]">
+                 Matches found
+               </p>
+               <p className="mt-1 text-lg font-bold tabular-nums">
+@@ -207,18 +165,18 @@ export default function MatchesPage() {
+         </div>
+ 
+         {error && (
+-          <div className="mb-6 rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-300">
++          <div className="mb-6 rounded-xl border border-[#9B2C2C]/30 bg-[#9B2C2C]/[0.07] p-4 text-sm text-[#9B2C2C]">
+             {error}
+           </div>
+         )}
+ 
+         <section className="mb-6 flex flex-wrap items-center gap-3">
+-          <label className="flex items-center gap-2 text-xs uppercase tracking-wider text-slate-500">
++          <label className="flex items-center gap-2 text-xs uppercase tracking-wider text-[#4A6357]">
+             Format
+             <select
+               value={matchFormat}
+               onChange={(event) => setMatchFormat(event.target.value)}
+-              className="rounded-xl border border-white/10 bg-[#111827] px-3 py-2 text-sm normal-case tracking-normal text-white outline-none focus:border-cyan-400"
++              className="rounded-xl border border-[#E3DCCD] bg-white px-3 py-2 text-sm normal-case tracking-normal text-[#14261F] outline-none focus:border-[#1B5E43]"
+             >
+               <option value="">All formats</option>
+               {formats.map((value) => (
+@@ -229,12 +187,12 @@ export default function MatchesPage() {
+             </select>
+           </label>
+ 
+-          <label className="flex items-center gap-2 text-xs uppercase tracking-wider text-slate-500">
++          <label className="flex items-center gap-2 text-xs uppercase tracking-wider text-[#4A6357]">
+             Season
+             <select
+               value={season}
+               onChange={(event) => setSeason(event.target.value)}
+-              className="rounded-xl border border-white/10 bg-[#111827] px-3 py-2 text-sm normal-case tracking-normal text-white outline-none focus:border-cyan-400"
++              className="rounded-xl border border-[#E3DCCD] bg-white px-3 py-2 text-sm normal-case tracking-normal text-[#14261F] outline-none focus:border-[#1B5E43]"
+             >
+               <option value="">All seasons</option>
+               {seasons.map((value) => (
+@@ -252,7 +210,7 @@ export default function MatchesPage() {
+                 setMatchFormat("");
+                 setSeason("");
+               }}
+-              className="rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-400 transition hover:border-cyan-400/40 hover:text-white"
++              className="rounded-xl border border-[#E3DCCD] px-3 py-2 text-xs text-[#4A6357] transition hover:border-[#1B5E43]/45 hover:text-[#14261F]"
+             >
+               Clear filters
+             </button>
+@@ -260,11 +218,11 @@ export default function MatchesPage() {
+         </section>
+ 
+         {loading ? (
+-          <div className="rounded-2xl border border-white/10 bg-[#111827] p-12 text-center text-slate-400">
++          <div className="rounded-2xl border border-[#E3DCCD] bg-white p-12 text-center text-[#4A6357]">
+             Loading matches...
+           </div>
+         ) : matches.length === 0 ? (
+-          <div className="rounded-2xl border border-white/10 bg-[#111827] p-12 text-center text-slate-400">
++          <div className="rounded-2xl border border-[#E3DCCD] bg-white p-12 text-center text-[#4A6357]">
+             {filtered
+               ? "No matches for that filter."
+               : "No matches stored yet. Run the Cricsheet import first."}
+@@ -278,7 +236,7 @@ export default function MatchesPage() {
+             </div>
+ 
+             <div className="mt-6 flex items-center justify-between gap-4">
+-              <p className="text-xs text-slate-500">
++              <p className="text-xs text-[#4A6357]">
+                 Showing {matches.length} of {total}
+               </p>
+ 
+@@ -287,7 +245,7 @@ export default function MatchesPage() {
+                   type="button"
+                   onClick={loadMore}
+                   disabled={loadingMore}
+-                  className="rounded-xl border border-cyan-400/30 bg-cyan-400/10 px-4 py-2 text-sm font-medium text-cyan-300 transition hover:bg-cyan-400/20 disabled:opacity-50"
++                  className="rounded-xl border border-[#1B5E43]/35 bg-[#1B5E43]/10 px-4 py-2 text-sm font-medium text-[#1B5E43] transition hover:bg-[#1B5E43]/15 disabled:opacity-50"
+                 >
+                   {loadingMore ? "Loading..." : "Load more"}
+                 </button>
+diff --git a/frontend/app/matchups/page.tsx b/frontend/app/matchups/page.tsx
+index c2fb954..61dd02d 100644
+--- a/frontend/app/matchups/page.tsx
++++ b/frontend/app/matchups/page.tsx
+@@ -32,8 +32,8 @@ function PlayerSearch({
+   loading,
+ }: PlayerSearchProps) {
+   return (
+-    <div className="rounded-2xl border border-white/10 bg-[#111827] p-6">
+-      <p className="text-sm font-semibold uppercase tracking-widest text-cyan-400">
++    <div className="rounded-2xl border border-[#E3DCCD] bg-white p-6">
++      <p className="text-sm font-semibold uppercase tracking-widest text-[#1B5E43]">
+         {title}
+       </p>
+ 
+@@ -44,13 +44,13 @@ function PlayerSearch({
+           if (event.key === "Enter") onSearch();
+         }}
+         placeholder={`Search ${title.toLowerCase()}...`}
+-        className="mt-4 w-full rounded-xl border border-white/10 bg-[#080d18] px-4 py-3 text-sm outline-none focus:border-cyan-400"
++        className="mt-4 w-full rounded-xl border border-[#E3DCCD] bg-[#F7F4EE] px-4 py-3 text-sm outline-none focus:border-[#1B5E43]"
+       />
+ 
+       <button
+         onClick={onSearch}
+         disabled={loading || query.trim().length < 2}
+-        className="mt-3 w-full rounded-xl bg-cyan-400 px-4 py-3 font-semibold text-[#080d18] transition hover:bg-cyan-300 disabled:opacity-40"
++        className="mt-3 w-full rounded-xl bg-[#1B5E43] px-4 py-3 font-semibold text-[#F7F4EE] transition hover:bg-[#1B5E43] disabled:opacity-40"
+       >
+         {loading ? "Searching..." : "Search Player"}
+       </button>
+@@ -63,14 +63,14 @@ function PlayerSearch({
+               onClick={() => setSelected(player)}
+               className={`w-full rounded-xl border p-3 text-left transition ${
+                 selected?.id === player.id
+-                  ? "border-cyan-400 bg-cyan-400/10"
+-                  : "border-white/10 bg-[#080d18] hover:border-white/30"
++                  ? "border-[#1B5E43] bg-[#1B5E43]/10"
++                  : "border-[#E3DCCD] bg-[#F7F4EE] hover:border-[#CFC6B4]"
+               }`}
+             >
+               <p className="font-semibold">
+                 {player.display_name || player.full_name}
+               </p>
+-              <p className="mt-1 text-xs text-slate-400">
++              <p className="mt-1 text-xs text-[#4A6357]">
+                 {player.playing_role || "Player"}
+                 {player.country ? ` · ${player.country}` : ""}
+               </p>
+@@ -80,8 +80,8 @@ function PlayerSearch({
+       )}
+ 
+       {selected && (
+-        <div className="mt-4 rounded-xl border border-cyan-400/20 bg-cyan-400/10 p-4">
+-          <p className="text-xs text-cyan-300">Selected player</p>
++        <div className="mt-4 rounded-xl border border-[#1B5E43]/25 bg-[#1B5E43]/10 p-4">
++          <p className="text-xs text-[#1B5E43]">Selected player</p>
+           <p className="mt-1 font-bold">
+             {selected.display_name || selected.full_name}
+           </p>
+@@ -186,37 +186,37 @@ export default function MatchupsPage() {
+   }
+ 
+   return (
+-    <main className="min-h-screen bg-[#080d18] text-white">
++    <main className="min-h-screen bg-[#F7F4EE] text-[#14261F]">
+       <div className="mx-auto max-w-7xl px-5 py-10">
+-        <Link href="/" className="text-sm text-slate-400 hover:text-white">
++        <Link href="/" className="text-sm text-[#4A6357] hover:text-[#14261F]">
+           ← Back to Dashboard
+         </Link>
+ 
+         <div className="mb-10 mt-6">
+-          <p className="text-sm font-semibold uppercase tracking-[0.25em] text-cyan-400">
++          <p className="text-sm font-semibold uppercase tracking-[0.25em] text-[#1B5E43]">
+             CricIQ Analytics
+           </p>
+-          <h1 className="mt-2 text-4xl font-bold md:text-5xl">
++          <h1 className="font-serif mt-2 text-4xl font-bold md:text-5xl">
+             Batter vs Bowler
+           </h1>
+-          <p className="mt-3 max-w-2xl text-slate-400">
++          <p className="mt-3 max-w-2xl text-[#4A6357]">
+             Analyse individual matchups using historical ball-by-ball
+             performance data.
+           </p>
+         </div>
+ 
+-        <div className="mb-6 rounded-xl border border-cyan-400/20 bg-cyan-400/5 p-4">
+-          <p className="text-sm font-semibold text-cyan-300">
++        <div className="mb-6 rounded-xl border border-[#1B5E43]/25 bg-[#1B5E43]/5 p-4">
++          <p className="text-sm font-semibold text-[#1B5E43]">
+             Dataset coverage: IPL T20
+           </p>
+-          <p className="mt-1 text-xs text-slate-400">
++          <p className="mt-1 text-xs text-[#4A6357]">
+             Results reflect the IPL matches currently loaded in CricIQ,
+             not complete career records across all competitions.
+           </p>
+         </div>
+ 
+         {error && (
+-          <div className="mb-6 rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-300">
++          <div className="mb-6 rounded-xl border border-[#9B2C2C]/30 bg-[#9B2C2C]/[0.07] p-4 text-sm text-[#9B2C2C]">
+             {error}
+           </div>
+         )}
+@@ -250,7 +250,7 @@ export default function MatchupsPage() {
+           disabled={
+             loadingResult || !selectedBatter || !selectedBowler
+           }
+-          className="mt-6 w-full rounded-xl bg-gradient-to-r from-cyan-400 to-blue-500 px-6 py-4 font-bold text-[#080d18] transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
++          className="mt-6 w-full rounded-xl bg-gradient-to-r from-[#1B5E43] to-[#1B5E43] px-6 py-4 font-bold text-[#F7F4EE] transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+         >
+           {loadingResult ? "Analysing Matchup..." : "Analyse Matchup"}
+         </button>
+@@ -258,12 +258,12 @@ export default function MatchupsPage() {
+         {result && (
+           <section className="mt-10">
+             <div className="mb-6 text-center">
+-              <p className="text-sm uppercase tracking-widest text-cyan-400">
++              <p className="text-sm uppercase tracking-widest text-[#1B5E43]">
+                 Matchup Report
+               </p>
+-              <h2 className="mt-3 text-2xl font-bold">
++              <h2 className="font-serif mt-3 text-2xl font-bold">
+                 {result.batter_name}
+-                <span className="mx-3 text-slate-500">vs</span>
++                <span className="mx-3 text-[#4A6357]">vs</span>
+                 {result.bowler_name}
+               </h2>
+             </div>
+@@ -288,32 +288,32 @@ export default function MatchupsPage() {
+               ].map((stat) => (
+                 <div
+                   key={stat.label}
+-                  className="rounded-2xl border border-white/10 bg-[#111827] p-6"
++                  className="rounded-2xl border border-[#E3DCCD] bg-white p-6"
+                 >
+-                  <p className="text-sm text-slate-400">{stat.label}</p>
++                  <p className="text-sm text-[#4A6357]">{stat.label}</p>
+                   <p className="mt-3 text-3xl font-bold">{stat.value}</p>
+                 </div>
+               ))}
+             </div>
+ 
+             <div className="grid gap-4 sm:grid-cols-2">
+-              <div className="rounded-2xl border border-white/10 bg-[#111827] p-6">
+-                <p className="text-sm text-slate-400">Fours</p>
+-                <p className="mt-2 text-3xl font-bold text-cyan-300">
++              <div className="rounded-2xl border border-[#E3DCCD] bg-white p-6">
++                <p className="text-sm text-[#4A6357]">Fours</p>
++                <p className="mt-2 text-3xl font-bold text-[#1B5E43]">
+                   {result.fours}
+                 </p>
+               </div>
+ 
+-              <div className="rounded-2xl border border-white/10 bg-[#111827] p-6">
+-                <p className="text-sm text-slate-400">Sixes</p>
+-                <p className="mt-2 text-3xl font-bold text-violet-300">
++              <div className="rounded-2xl border border-[#E3DCCD] bg-white p-6">
++                <p className="text-sm text-[#4A6357]">Sixes</p>
++                <p className="mt-2 text-3xl font-bold text-[#1B5E43]">
+                   {result.sixes}
+                 </p>
+               </div>
+             </div>
+ 
+-            <div className="mt-6 rounded-xl border border-white/10 bg-[#111827] p-5">
+-              <p className="text-sm leading-6 text-slate-400">
++            <div className="mt-6 rounded-xl border border-[#E3DCCD] bg-white p-5">
++              <p className="text-sm leading-6 text-[#4A6357]">
+                 These statistics represent the selected batter's historical
+                 performance against the selected bowler in the loaded IPL
+                 dataset. Averages are based on dismissals recorded by the
+diff --git a/frontend/app/page.tsx b/frontend/app/page.tsx
+index 5189e0d..ae8333a 100644
+--- a/frontend/app/page.tsx
++++ b/frontend/app/page.tsx
+@@ -1,4 +1,3 @@
+-
+ "use client";
+ 
+ import { useEffect, useState } from "react";
+@@ -6,616 +5,462 @@ import Link from "next/link";
+ 
+ import {
+   getDashboardStats,
++  getInsights,
++  getMatch,
+   getMatches,
+-  searchPlayers,
+   type DashboardStats,
++  type Insights,
++  type MatchDetail,
+   type MatchListItem,
+-  type PlayerSearchResult,
+-  type SeasonCount,
+ } from "@/lib/api";
+-
+-const stats = [
+-  { label: "Matches Analysed", key: "matches_analysed", icon: "🏏" },
+-  { label: "Players Tracked", key: "players_tracked", icon: "👤" },
+-  { label: "Teams Covered", key: "teams_covered", icon: "🛡️" },
+-  { label: "Deliveries Analysed", key: "deliveries_analysed", icon: "📊" },
+-] as const;
+-
+-const navItems = [
+-  { icon: "◫", label: "Overview", href: "/", active: true },
+-  { icon: "🏏", label: "Matches", href: "/matches" },
+-  { icon: "♙", label: "Players", href: "/#player-search" },
+-  { icon: "♜", label: "Teams", href: "/teams" },
+-  { icon: "⇄", label: "Comparisons", href: "/compare" },
+-  { icon: "◈", label: "Matchups", href: "/matchups" },
+-  { icon: "📈", label: "Shot analysis", href: "/shot-analysis" },
++import { formatDate, resultLabel } from "@/lib/format";
++
++const NAV = [
++  { label: "Overview", href: "/", active: true },
++  { label: "Matches", href: "/matches" },
++  { label: "Players", href: "/players" },
++  { label: "Teams", href: "/teams" },
++  { label: "Comparisons", href: "/compare" },
++  { label: "Matchups", href: "/matchups" },
++  { label: "Shot analysis", href: "/shot-analysis" },
+ ];
+ 
++const CARD = "rounded-xl border border-[#E3DCCD] bg-white";
++
+ function SectionTitle({
+   title,
+-  subtitle,
++  note,
++  action,
+ }: {
+   title: string;
+-  subtitle?: string;
++  note?: string;
++  action?: { href: string; label: string };
+ }) {
+   return (
+-    <div>
+-      <h2 className="text-lg font-semibold text-white">{title}</h2>
+-      {subtitle && (
+-        <p className="mt-1 text-xs text-slate-500">{subtitle}</p>
++    <div className="mb-4 flex items-baseline justify-between gap-4">
++      <div>
++        <h2 className="font-serif text-lg tracking-tight text-[#14261F]">
++          {title}
++        </h2>
++        {note && <p className="mt-1 text-xs text-[#4A6357]">{note}</p>}
++      </div>
++      {action && (
++        <Link
++          href={action.href}
++          className="shrink-0 text-xs font-medium text-[#1B5E43] underline-offset-4 hover:underline"
++        >
++          {action.label}
++        </Link>
+       )}
+     </div>
+   );
+ }
+ 
+-function Dashboard() {
+-  const [dashboardData, setDashboardData] =
+-    useState<DashboardStats | null>(null);
+-  const [apiError, setApiError] = useState("");
+-
+-  const [playerQuery, setPlayerQuery] = useState("");
+-  const [playerResults, setPlayerResults] = useState<
+-    PlayerSearchResult[]
+-  >([]);
+-  const [playerSearchLoading, setPlayerSearchLoading] = useState(false);
+-  const [playerSearchError, setPlayerSearchError] = useState("");
+-
+-  const [recentMatches, setRecentMatches] = useState<MatchListItem[]>([]);
+-  const [matchesTotal, setMatchesTotal] = useState(0);
+-  const [seasonCounts, setSeasonCounts] = useState<SeasonCount[]>([]);
+-  const [formats, setFormats] = useState<string[]>([]);
+-  const [seasons, setSeasons] = useState<string[]>([]);
+-  const [matchesError, setMatchesError] = useState("");
+-
+-  // Fetch dashboard statistics
+-  useEffect(() => {
+-    getDashboardStats()
+-      .then(setDashboardData)
+-      .catch((error) => setApiError(error.message));
+-  }, []);
++function Stat({ label, value }: { label: string; value: string }) {
++  return (
++    <div className="flex items-baseline justify-between gap-4 border-b border-[#EDE7DA] py-2.5 last:border-0 last:pb-0">
++      <span className="text-xs uppercase tracking-wider text-[#4A6357]">
++        {label}
++      </span>
++      <span className="font-serif text-lg tabular-nums text-[#14261F]">
++        {value}
++      </span>
++    </div>
++  );
++}
+ 
+-  // Recent matches, the season split and the coverage panel all come from
+-  // one call, so the dashboard only states what the database actually holds.
+-  useEffect(() => {
+-    getMatches({ limit: 5 })
+-      .then((data) => {
+-        setRecentMatches(data.matches);
+-        setMatchesTotal(data.total);
+-        setSeasonCounts(data.seasonCounts);
+-        setFormats(data.formats);
+-        setSeasons(data.seasons);
+-      })
+-      .catch((error) => setMatchesError(error.message));
+-  }, []);
++function LatestMatch({ match }: { match: MatchDetail }) {
++  const topBatter = match.innings
++    .map((innings) => innings.top_batter)
++    .filter((batter) => batter !== null)
++    .sort((a, b) => b.runs - a.runs)[0];
+ 
+-  // Search players through the CricIQ API
+-  useEffect(() => {
+-    const query = playerQuery.trim();
++  const topBowler = match.innings
++    .map((innings) => innings.top_bowler)
++    .filter((bowler) => bowler !== null)
++    .sort((a, b) => b.wickets - a.wickets || a.runs_conceded - b.runs_conceded)[0];
++
++  return (
++    <section className={`${CARD} p-5 md:p-6`}>
++      <p className="text-[11px] uppercase tracking-[0.2em] text-[#A84A22]">
++        Latest match
++      </p>
++
++      <div className="mt-3 flex flex-wrap items-end justify-between gap-4">
++        <div>
++          <h2 className="font-serif text-2xl leading-tight tracking-tight text-[#14261F] md:text-3xl">
++            {match.innings.length
++              ? match.innings
++                  .map((innings) => innings.team?.short_name ?? innings.team?.name ?? "?")
++                  .join(" vs ")
++              : `Match ${match.id}`}
++          </h2>
++          <p className="mt-2 text-sm text-[#4A6357]">
++            {formatDate(match.date)}
++            {match.venue ? ` · ${match.venue.name}` : ""}
++            {match.competition ? ` · ${match.competition}` : ""}
++          </p>
++        </div>
+ 
+-    if (query.length < 2) {
+-      setPlayerResults([]);
+-      setPlayerSearchError("");
+-      setPlayerSearchLoading(false);
+-      return;
+-    }
++        <p className="text-sm text-[#A84A22]">{resultLabel(match)}</p>
++      </div>
++
++      <div className="mt-5 divide-y divide-[#EDE7DA] border-y border-[#EDE7DA]">
++        {match.innings.map((innings) => (
++          <div
++            key={innings.number}
++            className="flex items-baseline justify-between gap-4 py-3"
++          >
++            <span className="text-sm text-[#1F3A30]">
++              {innings.team?.name ?? "Unknown team"}
++            </span>
++            <span className="shrink-0 font-serif text-xl tabular-nums text-[#14261F]">
++              {innings.runs}/{innings.wickets}
++              <span className="ml-2 font-sans text-xs text-[#4A6357]">
++                ({innings.overs} ov)
++              </span>
++            </span>
++          </div>
++        ))}
++      </div>
++
++      {(topBatter || topBowler) && (
++        <div className="mt-4 flex flex-wrap gap-x-8 gap-y-2 text-xs text-[#4A6357]">
++          {topBatter && (
++            <p>
++              <span className="uppercase tracking-wider text-[#4A6357]">
++                Top scorer{" "}
++              </span>
++              {topBatter.player_name} · {topBatter.runs} ({topBatter.balls})
++            </p>
++          )}
++          {topBowler && (
++            <p>
++              <span className="uppercase tracking-wider text-[#4A6357]">
++                Top bowler{" "}
++              </span>
++              {topBowler.player_name} · {topBowler.wickets}/
++              {topBowler.runs_conceded}
++            </p>
++          )}
++        </div>
++      )}
++
++      <Link
++        href={`/matches/${match.id}`}
++        className="mt-5 inline-block rounded-lg bg-[#1B5E43] px-4 py-2 text-sm font-medium text-[#F7F4EE] transition hover:bg-[#164C36]"
++      >
++        Full scorecard
++      </Link>
++    </section>
++  );
++}
++
++function RecentRow({ match }: { match: MatchListItem }) {
++  return (
++    <Link
++      href={`/matches/${match.id}`}
++      className="grid grid-cols-1 gap-y-1 border-b border-[#EDE7DA] py-3 last:border-0 hover:bg-[#FBF8F2] sm:grid-cols-[1fr_auto] sm:items-baseline sm:gap-x-4"
++    >
++      <div className="min-w-0">
++        <p className="truncate text-sm text-[#1F3A30]">
++          {match.innings.length
++            ? match.innings
++                .map((innings) => innings.team?.short_name ?? innings.team?.name ?? "?")
++                .join(" vs ")
++            : `Match ${match.id}`}
++        </p>
++        <p className="text-xs text-[#4A6357]">
++          {formatDate(match.date)}
++          {match.venue ? ` · ${match.venue.name}` : ""}
++        </p>
++      </div>
+ 
++      <div className="text-left sm:text-right">
++        <p className="text-sm tabular-nums text-[#14261F]">
++          {match.innings
++            .map((innings) => `${innings.runs}/${innings.wickets}`)
++            .join("  ·  ") || "—"}
++        </p>
++        <p className="text-xs text-[#A84A22]">{resultLabel(match)}</p>
++      </div>
++    </Link>
++  );
++}
++
++export default function Overview() {
++  const [stats, setStats] = useState<DashboardStats | null>(null);
++  const [latest, setLatest] = useState<MatchDetail | null>(null);
++  const [recent, setRecent] = useState<MatchListItem[]>([]);
++  const [insights, setInsights] = useState<Insights | null>(null);
++  const [error, setError] = useState("");
++
++  useEffect(() => {
+     let cancelled = false;
+ 
+-    setPlayerSearchLoading(true);
+-    setPlayerSearchError("");
+-
+-    const timeoutId = window.setTimeout(() => {
+-      searchPlayers(query)
+-        .then((results) => {
+-          if (!cancelled) {
+-            setPlayerResults(results);
+-          }
+-        })
+-        .catch((error) => {
+-          if (!cancelled) {
+-            setPlayerSearchError(
+-              error instanceof Error
+-                ? error.message
+-                : "Player search failed"
+-            );
+-          }
+-        })
+-        .finally(() => {
+-          if (!cancelled) {
+-            setPlayerSearchLoading(false);
+-          }
+-        });
+-    }, 300);
++    Promise.all([
++      getDashboardStats(),
++      getMatches({ limit: 6 }),
++      getInsights(3),
++    ])
++      .then(async ([statsData, matchList, insightData]) => {
++        if (cancelled) return;
++
++        setStats(statsData);
++        setRecent(matchList.matches);
++        setInsights(insightData);
++
++        if (matchList.matches.length > 0) {
++          const detail = await getMatch(matchList.matches[0].id);
++          if (!cancelled) setLatest(detail);
++        }
++      })
++      .catch(() => {
++        if (!cancelled) {
++          setError(
++            "Unable to reach the CricIQ API. Check that the backend is running."
++          );
++        }
++      });
+ 
+     return () => {
+       cancelled = true;
+-      window.clearTimeout(timeoutId);
+     };
+-  }, [playerQuery]);
++  }, []);
+ 
+-  return (
+-    <main className="min-h-screen bg-[#080d19] text-slate-200">
+-      <div className="flex min-h-screen">
+-
+-        {/* Sidebar */}
+-        <aside className="hidden w-64 shrink-0 border-r border-white/[0.06] bg-[#0c1424] px-5 py-7 lg:flex lg:flex-col">
+-          <div className="mb-12 flex items-center gap-3 px-2">
+-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-600 text-xl">
+-              🏏
+-            </div>
++  const topScorer = insights?.leading_run_scorers[0];
++  const topBowler = insights?.leading_wicket_takers[0];
++  const topTotal = insights?.highest_team_totals[0];
+ 
+-            <div>
+-              <h1 className="text-xl font-bold tracking-wide text-white">
+-                Cric<span className="text-blue-400">IQ</span>
+-              </h1>
+-              <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">
+-                Cricket Intelligence
+-              </p>
+-            </div>
++  return (
++    <main className="min-h-screen bg-[#F7F4EE] text-[#1F3A30]">
++      <div className="mx-auto flex min-h-screen max-w-[1400px]">
++        <aside className="hidden w-60 shrink-0 border-r border-[#E3DCCD] px-6 py-8 lg:flex lg:flex-col">
++          <div>
++            <p className="font-serif text-2xl tracking-tight text-[#14261F]">
++              Cric<span className="text-[#1B5E43]">IQ</span>
++            </p>
++            <p className="mt-1 text-[10px] uppercase tracking-[0.2em] text-[#4A6357]">
++              Cricket analytics
++            </p>
+           </div>
+ 
+-          <p className="mb-4 px-3 text-[10px] font-semibold uppercase tracking-[0.2em] text-slate-600">
+-            Workspace
+-          </p>
+-
+-          <nav className="space-y-2">
+-            {navItems.map((item) => (
++          <nav className="mt-10 space-y-1">
++            {NAV.map((item) => (
+               <Link
+                 key={item.label}
+                 href={item.href}
+-                className={`flex items-center gap-3 rounded-xl px-4 py-3 text-sm transition ${
++                className={`block rounded-md px-3 py-2 text-sm transition ${
+                   item.active
+-                    ? "border border-blue-500/20 bg-blue-600/15 font-medium text-blue-400"
+-                    : "text-slate-400 hover:bg-white/[0.04] hover:text-white"
++                    ? "bg-[#1B5E43] font-medium text-[#F7F4EE]"
++                    : "text-[#33544A] hover:bg-[#EFE9DE]"
+                 }`}
+               >
+-                <span className="text-lg">{item.icon}</span>
+                 {item.label}
+-
+-                {item.active && (
+-                  <span className="ml-auto h-1.5 w-1.5 rounded-full bg-blue-400" />
+-                )}
+               </Link>
+             ))}
+           </nav>
+ 
+-          <div className="mt-auto rounded-2xl border border-blue-500/20 bg-blue-500/[0.06] p-4">
+-            <div className="mb-3 text-2xl">💡</div>
+-            <h3 className="text-sm font-semibold text-white">
+-              Cricket Insights
+-            </h3>
+-            <p className="mt-2 text-xs leading-5 text-slate-400">
+-              Explore player matchups, team trends and performance analytics.
++          <div className="mt-auto pt-8 text-xs text-[#4A6357]">
++            <p className="border-t border-[#E3DCCD] pt-4">
++              Cricsheet ball-by-ball data
+             </p>
+-            <span className="mt-4 block text-xs font-medium text-blue-400">
+-              Intelligence starts here →
+-            </span>
+-          </div>
+-
+-          <div className="mt-6 flex items-center gap-3 border-t border-white/[0.06] pt-5">
+-            <div className="flex h-9 w-9 items-center justify-center rounded-full bg-slate-700 text-sm font-bold text-white">
+-              AB
+-            </div>
+-            <div>
+-              <p className="text-sm font-medium text-white">
+-                CricIQ Workspace
+-              </p>
+-              <p className="text-xs text-slate-500">Analyst account</p>
+-            </div>
++            <p className="mt-1">IPL · T20</p>
+           </div>
+         </aside>
+ 
+-        {/* Main content */}
+         <div className="min-w-0 flex-1">
+-
+-          {/* Header */}
+-          <header className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.06] px-5 py-5 md:px-9">
++          <header className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E3DCCD] px-5 py-5 md:px-8">
+             <div>
+-              <p className="text-xs text-slate-500">
+-                Workspace / Overview
++              <p className="text-xs uppercase tracking-[0.2em] text-[#4A6357]">
++                Overview
+               </p>
+-              <h2 className="mt-1 text-xl font-semibold text-white">
+-                Cricket Intelligence Dashboard
+-              </h2>
++              <h1 className="font-serif mt-1 font-serif text-2xl tracking-tight text-[#14261F]">
++                Cricket intelligence
++              </h1>
+             </div>
+ 
+-            <div className="flex items-center gap-3">
+-              <div className="hidden rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-xs text-slate-400 sm:block">
+-                ◷ Historical Data
+-              </div>
+-              <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/10 bg-white/[0.04]">
+-                🔔
+-              </div>
+-            </div>
+-          </header>
+-
+-          <div className="space-y-8 px-5 py-8 md:px-9">
+-
+-            {/* Welcome */}
+-            <section className="flex flex-wrap items-end justify-between gap-4">
+-              <div>
+-                <p className="text-sm text-blue-400">
+-                  WELCOME TO CRICIQ
+-                </p>
+-                <h1 className="mt-2 text-2xl font-bold tracking-tight text-white md:text-3xl">
+-                  Understand the game.
+-                  <span className="text-blue-400">
+-                    {" "}Beyond the numbers.
+-                  </span>
+-                </h1>
+-                <p className="mt-2 text-sm text-slate-400">
+-                  Your central hub for cricket performance and match
+-                  intelligence.
+-                </p>
+-              </div>
+-
+-              <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/[0.07] px-3 py-2 text-xs text-emerald-300">
+-                HISTORICAL DATA · CRICSHEET
+-              </div>
+-            </section>
+-
+-            {/* Statistics */}
+-            <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+-              {stats.map((stat) => (
+-                <div
+-                  key={stat.key}
+-                  className="rounded-2xl border border-white/[0.07] bg-[#101a2c] p-5 transition hover:border-blue-500/30"
++            <nav className="flex flex-wrap gap-x-4 gap-y-1 text-sm lg:hidden">
++              {NAV.filter((item) => !item.active).map((item) => (
++                <Link
++                  key={item.label}
++                  href={item.href}
++                  className="text-[#1B5E43]"
+                 >
+-                  <div className="flex items-center justify-between">
+-                    <p className="text-sm text-slate-400">
+-                      {stat.label}
+-                    </p>
+-                    <span className="text-xl">{stat.icon}</span>
+-                  </div>
+-
+-                  <div className="mt-5">
+-                    <p className="text-3xl font-bold text-white">
+-                      {dashboardData
+-                        ? dashboardData[stat.key].toLocaleString("en-IN")
+-                        : apiError
+-                          ? "Unavailable"
+-                          : "Loading..."}
+-                    </p>
+-                  </div>
+-
+-                  <p className="mt-2 text-[11px] text-slate-500">
+-                    {apiError
+-                      ? "API connection failed"
+-                      : "Connected to CricIQ API"}
+-                  </p>
+-                </div>
++                  {item.label}
++                </Link>
+               ))}
+-            </section>
++            </nav>
++          </header>
+ 
+-            {/* Charts and insights */}
+-            <section className="grid grid-cols-1 gap-5 xl:grid-cols-3">
+-
+-              <div className="rounded-2xl border border-white/[0.07] bg-[#101a2c] p-5 xl:col-span-2">
+-                <div className="flex flex-wrap items-center justify-between gap-3">
+-                  <SectionTitle
+-                    title="Matches by season"
+-                    subtitle="Counted from the matches table"
+-                  />
+-                  <span className="rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-400">
+-                    {matchesTotal.toLocaleString("en-IN")} matches
+-                  </span>
+-                </div>
++          <div className="space-y-8 px-5 py-7 md:px-8">
++            {error && (
++              <p className="rounded-lg border border-[#9B2C2C]/30 bg-[#9B2C2C]/[0.06] px-4 py-3 text-sm text-[#9B2C2C]">
++                {error}
++              </p>
++            )}
+ 
+-                {seasonCounts.length === 0 ? (
+-                  <p className="mt-10 text-sm text-slate-500">
+-                    No seasons stored yet.
+-                  </p>
++            <section className="grid grid-cols-1 gap-5 lg:grid-cols-3">
++              <div className="lg:col-span-2">
++                {latest ? (
++                  <LatestMatch match={latest} />
+                 ) : (
+-                  <div className="mt-7 flex h-52 items-end gap-2">
+-                    {seasonCounts.map((row) => {
+-                      const peak = Math.max(
+-                        ...seasonCounts.map((item) => item.matches),
+-                        1
+-                      );
+-                      const height = Math.max(
+-                        4,
+-                        Math.round((row.matches / peak) * 140)
+-                      );
+-
+-                      return (
+-                        <div
+-                          key={row.season}
+-                          className="flex h-full flex-1 flex-col items-center justify-end gap-2"
+-                        >
+-                          <span className="text-[10px] tabular-nums text-slate-400">
+-                            {row.matches}
+-                          </span>
+-                          <div
+-                            className="w-full rounded-t-md bg-blue-500/70"
+-                            style={{ height }}
+-                          />
+-                          <span className="text-[10px] text-slate-500">
+-                            {row.season}
+-                          </span>
+-                        </div>
+-                      );
+-                    })}
++                  <div className={`${CARD} p-6 text-sm text-[#4A6357]`}>
++                    {error ? "No match loaded." : "Loading the latest match…"}
+                   </div>
+                 )}
+               </div>
+ 
+-              <div className="rounded-2xl border border-white/[0.07] bg-[#101a2c] p-5">
+-                <SectionTitle
+-                  title="Dataset coverage"
+-                  subtitle="What is actually stored"
+-                />
+-
+-                <dl className="mt-6 space-y-4">
+-                  {[
+-                    {
+-                      label: "Formats",
+-                      value: formats.length ? formats.join(" · ") : "—",
+-                    },
+-                    {
+-                      label: "Seasons",
+-                      value: seasons.length ? seasons.join(", ") : "—",
+-                    },
+-                    {
+-                      label: "Matches",
+-                      value: matchesTotal.toLocaleString("en-IN"),
+-                    },
+-                    {
+-                      label: "Teams",
+-                      value: dashboardData
+-                        ? dashboardData.teams_covered.toLocaleString("en-IN")
+-                        : "…",
+-                    },
+-                    {
+-                      label: "Players",
+-                      value: dashboardData
+-                        ? dashboardData.players_tracked.toLocaleString("en-IN")
+-                        : "…",
+-                    },
+-                    {
+-                      label: "Deliveries",
+-                      value: dashboardData
+-                        ? dashboardData.deliveries_analysed.toLocaleString("en-IN")
+-                        : "…",
+-                    },
+-                  ].map((row) => (
+-                    <div
+-                      key={row.label}
+-                      className="flex items-baseline justify-between gap-3 border-b border-white/[0.05] pb-3 last:border-0 last:pb-0"
+-                    >
+-                      <dt className="text-xs uppercase tracking-wider text-slate-500">
+-                        {row.label}
+-                      </dt>
+-                      <dd className="text-right text-sm font-medium text-white">
+-                        {row.value}
+-                      </dd>
+-                    </div>
+-                  ))}
+-                </dl>
+-              </div>
+-            </section>
++              <section className={`${CARD} p-5`}>
++                <h2 className="font-serif text-lg tracking-tight text-[#14261F]">
++                  In the database
++                </h2>
++                <p className="mt-1 mb-3 text-xs text-[#4A6357]">
++                  Counted, not estimated
++                </p>
+ 
+-            {/* Matches */}
+-            <section className="rounded-2xl border border-white/[0.07] bg-[#101a2c] p-5">
+-              <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+-                <SectionTitle
+-                  title="Recent Matches"
+-                  subtitle="Newest matches in the database"
++                <Stat
++                  label="Matches"
++                  value={
++                    stats ? stats.matches_analysed.toLocaleString("en-IN") : "…"
++                  }
+                 />
+-                <Link
+-                  href="/matches"
+-                  className="text-xs font-medium text-blue-400 hover:text-blue-300"
+-                >
+-                  View all →
+-                </Link>
+-              </div>
+-
+-              <div className="space-y-3">
+-                {matchesError && (
+-                  <p className="text-sm text-red-400">
+-                    Could not load matches: {matchesError}
+-                  </p>
+-                )}
+-
+-                {!matchesError && recentMatches.length === 0 && (
+-                  <p className="text-sm text-slate-500">
+-                    No matches stored yet.
+-                  </p>
+-                )}
+-
+-                {recentMatches.map((match) => (
+-                  <Link
+-                    key={match.id}
+-                    href={`/matches/${match.id}`}
+-                    className="block rounded-xl border border-white/[0.05] bg-white/[0.02] p-4 transition hover:border-cyan-400/40"
+-                  >
+-                    <div className="flex flex-wrap items-center justify-between gap-4">
+-                      <div className="min-w-0">
+-                        <p className="text-sm font-semibold text-white">
+-                          {match.innings.length
+-                            ? match.innings
+-                                .map(
+-                                  (innings) =>
+-                                    innings.team?.short_name ??
+-                                    innings.team?.name ??
+-                                    "?"
+-                                )
+-                                .join(" vs ")
+-                            : `Match ${match.id}`}
+-                        </p>
+-                        <p className="mt-1 text-xs text-slate-500">
+-                          {[match.format, match.season, match.venue?.name]
+-                            .filter(Boolean)
+-                            .join(" · ")}
+-                        </p>
+-                      </div>
+-
+-                      <div className="text-right">
+-                        <p className="text-sm font-semibold tabular-nums text-white">
+-                          {match.innings
+-                            .map(
+-                              (innings) =>
+-                                `${innings.runs}/${innings.wickets}`
+-                            )
+-                            .join("  ·  ") || "—"}
+-                        </p>
+-                        <p className="mt-1 text-xs text-emerald-400">
+-                          {match.winner
+-                            ? `${match.winner.name} won`
+-                            : "No result recorded"}
+-                        </p>
+-                      </div>
+-                    </div>
+-                  </Link>
+-                ))}
+-              </div>
+-            </section>
+-
+-            {/* Player Intelligence */}
+-            <section className="rounded-2xl border border-white/[0.07] bg-[#101a2c] p-5">
+-              <div className="mb-5">
+-                <SectionTitle
+-                  title="Player Intelligence"
+-                  subtitle="Search players from the CricIQ historical database"
++                <Stat
++                  label="Deliveries"
++                  value={
++                    stats
++                      ? stats.deliveries_analysed.toLocaleString("en-IN")
++                      : "…"
++                  }
+                 />
+-              </div>
++                <Stat
++                  label="Players"
++                  value={
++                    stats ? stats.players_tracked.toLocaleString("en-IN") : "…"
++                  }
++                />
++                <Stat
++                  label="Teams"
++                  value={
++                    stats ? stats.teams_covered.toLocaleString("en-IN") : "…"
++                  }
++                />
++              </section>
++            </section>
+ 
+-              {/* Search input */}
+-              <div className="mb-5">
+-                <label
+-                  htmlFor="player-search"
+-                  className="mb-2 block text-xs font-medium text-slate-400"
+-                >
+-                  SEARCH PLAYER
+-                </label>
+-
+-                <div className="relative">
+-                  <input
+-                    id="player-search"
+-                    type="text"
+-                    value={playerQuery}
+-                    onChange={(event) => setPlayerQuery(event.target.value)}
+-                    placeholder="Search by player name (e.g. Virat Kohli)"
+-                    className="w-full rounded-xl border border-white/10 bg-[#0c1424] px-4 py-3 text-sm text-white outline-none transition placeholder:text-slate-600 focus:border-blue-500/60 focus:ring-1 focus:ring-blue-500/30"
+-                  />
+-
+-                  {playerQuery && (
+-                    <button
+-                      type="button"
+-                      onClick={() => setPlayerQuery("")}
+-                      className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-slate-400 hover:text-white"
+-                    >
+-                      Clear
+-                    </button>
++            <section>
++              <SectionTitle
++                title="Leading figures"
++                note="Across every delivery stored, with the sample shown"
++                action={{ href: "/players", label: "All players" }}
++              />
++
++              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
++                <div className={`${CARD} p-5`}>
++                  <p className="text-xs uppercase tracking-wider text-[#4A6357]">
++                    Most runs
++                  </p>
++                  {topScorer ? (
++                    <>
++                      <p className="mt-2 font-serif text-xl text-[#14261F]">
++                        {topScorer.player_name}
++                      </p>
++                      <p className="mt-1 text-sm text-[#1B5E43]">
++                        {topScorer.runs} runs
++                        <span className="text-[#4A6357]">
++                          {" "}
++                          · {topScorer.balls} balls · SR {topScorer.strike_rate}
++                        </span>
++                      </p>
++                      <p className="mt-2 text-xs text-[#4A6357]">
++                        {topScorer.innings} innings in this dataset
++                      </p>
++                    </>
++                  ) : (
++                    <p className="mt-2 text-sm text-[#4A6357]">No deliveries yet</p>
+                   )}
+                 </div>
+ 
+-                <p className="mt-2 text-[11px] text-slate-500">
+-                  Enter at least 2 characters to search. Profile information
+-                  is shown when available.
+-                </p>
+-              </div>
+-
+-              {/* Search status */}
+-              {playerSearchLoading && (
+-                <p className="mb-4 text-sm text-blue-400">
+-                  Searching players...
+-                </p>
+-              )}
+-
+-              {playerSearchError && (
+-                <div className="mb-4 rounded-lg border border-red-500/20 bg-red-500/[0.06] p-3 text-sm text-red-400">
+-                  {playerSearchError}
++                <div className={`${CARD} p-5`}>
++                  <p className="text-xs uppercase tracking-wider text-[#4A6357]">
++                    Most wickets
++                  </p>
++                  {topBowler ? (
++                    <>
++                      <p className="mt-2 font-serif text-xl text-[#14261F]">
++                        {topBowler.player_name}
++                      </p>
++                      <p className="mt-1 text-sm text-[#1B5E43]">
++                        {topBowler.wickets} wickets
++                        <span className="text-[#4A6357]">
++                          {" "}
++                          · {topBowler.overs} ov · econ{" "}
++                          {topBowler.economy_rate}
++                        </span>
++                      </p>
++                      <p className="mt-2 text-xs text-[#4A6357]">
++                        {topBowler.legal_balls} legal balls bowled
++                      </p>
++                    </>
++                  ) : (
++                    <p className="mt-2 text-sm text-[#4A6357]">No deliveries yet</p>
++                  )}
+                 </div>
+-              )}
+ 
+-              {/* Player results */}
+-              <div className="overflow-x-auto">
+-                <table className="w-full min-w-[650px] text-left text-sm">
+-                  <thead>
+-                    <tr className="border-b border-white/[0.07] text-xs text-slate-500">
+-                      <th className="pb-4 font-medium">PLAYER</th>
+-                      <th className="pb-4 font-medium">COUNTRY</th>
+-                      <th className="pb-4 font-medium">BATTING STYLE</th>
+-                      <th className="pb-4 font-medium">BOWLING STYLE</th>
+-                      <th className="pb-4 font-medium">ROLE</th>
+-                    </tr>
+-                  </thead>
+-
+-                  <tbody>
+-                    {playerResults.map((player) => (
+-                      <tr
+-                        key={player.id}
+-                        className="border-b border-white/[0.04] last:border-0 transition-colors hover:bg-white/[0.04]"
++                <div className={`${CARD} p-5`}>
++                  <p className="text-xs uppercase tracking-wider text-[#4A6357]">
++                    Highest total
++                  </p>
++                  {topTotal ? (
++                    <>
++                      <p className="mt-2 font-serif text-xl text-[#14261F]">
++                        {topTotal.team ?? "Unknown"}
++                      </p>
++                      <p className="mt-1 text-sm text-[#1B5E43]">
++                        {topTotal.runs}/{topTotal.wickets}
++                        <span className="text-[#4A6357]">
++                          {" "}
++                          ({topTotal.overs} ov)
++                          {topTotal.opponent ? ` v ${topTotal.opponent}` : ""}
++                        </span>
++                      </p>
++                      <Link
++                        href={`/matches/${topTotal.match_id}`}
++                        className="mt-2 inline-block text-xs text-[#1B5E43] underline-offset-4 hover:underline"
+                       >
+-                        <td className="py-4 font-medium text-white">
+-                          <Link
+-                            href={`/players/${player.id}`}
+-                            className="flex items-center gap-2 transition-colors hover:text-blue-400"
+-                          >
+-                            {player.display_name || player.full_name}
+-                            <span className="text-xs text-blue-400">↗</span>
+-                          </Link>
+-                        </td>
+-
+-                        <td className="py-4 text-slate-400">
+-                          {player.country || "—"}
+-                        </td>
+-
+-                        <td className="py-4 text-slate-300">
+-                          {player.batting_style || "—"}
+-                        </td>
+-
+-                        <td className="py-4 text-slate-300">
+-                          {player.bowling_style || "—"}
+-                        </td>
+-
+-                        <td className="py-4">
+-                          <span className="rounded-md bg-blue-500/10 px-2 py-1 text-[11px] text-blue-400">
+-                            {player.playing_role || "Unknown"}
+-                          </span>
+-                        </td>
+-                      </tr>
+-                    ))}
+-                  </tbody>
+-                </table>
+-
+-                {!playerSearchLoading &&
+-                  !playerSearchError &&
+-                  playerQuery.trim().length < 2 && (
+-                    <div className="py-10 text-center text-sm text-slate-500">
+-                      Start typing a player's name to see search results.
+-                    </div>
+-                  )}
+-
+-                {!playerSearchLoading &&
+-                  !playerSearchError &&
+-                  playerQuery.trim().length >= 2 &&
+-                  playerResults.length === 0 && (
+-                    <div className="py-10 text-center text-sm text-slate-500">
+-                      No players found. Try another name.
+-                    </div>
++                        {formatDate(topTotal.date)}
++                      </Link>
++                    </>
++                  ) : (
++                    <p className="mt-2 text-sm text-[#4A6357]">No innings yet</p>
+                   )}
++                </div>
+               </div>
++            </section>
+ 
+-              <p className="mt-4 text-[11px] text-slate-600">
+-                Data source: Cricsheet IPL historical dataset. Player profile
+-                details are currently available for selected verified players.
+-              </p>
++            <section className={`${CARD} p-5`}>
++              <SectionTitle
++                title="Recent matches"
++                action={{ href: "/matches", label: "All matches" }}
++              />
++
++              {recent.length === 0 ? (
++                <p className="py-6 text-sm text-[#4A6357]">
++                  {error ? "No matches loaded." : "Loading matches…"}
++                </p>
++              ) : (
++                recent.map((match) => (
++                  <RecentRow key={match.id} match={match} />
++                ))
++              )}
+             </section>
+ 
+-            {/* Footer */}
+-            <footer className="border-t border-white/[0.06] py-5 text-center text-xs text-slate-600">
+-              CricIQ © 2026 · Cricket Intelligence Platform · Development
+-              Preview
++            <footer className="border-t border-[#E3DCCD] pt-5 text-xs text-[#4A6357]">
++              CricIQ · data from Cricsheet ball-by-ball files
+             </footer>
+-
+           </div>
+         </div>
+       </div>
+     </main>
+   );
+ }
+-
+-export default function Home() {
+-  return <Dashboard />;
+-}
+diff --git a/frontend/app/players/[playerId]/page.tsx b/frontend/app/players/[playerId]/page.tsx
+index 464f32a..a7c46d6 100644
+--- a/frontend/app/players/[playerId]/page.tsx
++++ b/frontend/app/players/[playerId]/page.tsx
+@@ -28,13 +28,13 @@ function StatCard({
+   description?: string;
+ }) {
+   return (
+-    <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+-      <p className="text-xs font-medium uppercase tracking-wider text-slate-500">
++    <div className="rounded-xl border border-[#E3DCCD] bg-white p-5">
++      <p className="text-xs font-medium uppercase tracking-wider text-[#4A6357]">
+         {label}
+       </p>
+-      <p className="mt-3 text-2xl font-bold text-white">{value}</p>
++      <p className="mt-3 text-2xl font-bold text-[#14261F]">{value}</p>
+       {description && (
+-        <p className="mt-2 text-xs text-slate-500">{description}</p>
++        <p className="mt-2 text-xs text-[#4A6357]">{description}</p>
+       )}
+     </div>
+   );
+@@ -53,32 +53,32 @@ function PhaseCard({
+   stats: ShotAnalysis["phases"]["powerplay"];
+ }) {
+   return (
+-    <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+-      <p className="text-sm font-semibold text-blue-400">{name}</p>
++    <div className="rounded-xl border border-[#E3DCCD] bg-white p-5">
++      <p className="text-sm font-semibold text-[#1B5E43]">{name}</p>
+ 
+-      <p className="mt-3 text-3xl font-bold text-white">
++      <p className="mt-3 text-3xl font-bold text-[#14261F]">
+         {formatValue(stats.strike_rate)}
+       </p>
+-      <p className="text-xs text-slate-500">Strike rate</p>
++      <p className="text-xs text-[#4A6357]">Strike rate</p>
+ 
+       <div className="mt-5 grid grid-cols-2 gap-4">
+         <div>
+-          <p className="text-xl font-semibold text-white">{stats.runs}</p>
+-          <p className="text-xs text-slate-500">Runs</p>
++          <p className="text-xl font-semibold text-[#14261F]">{stats.runs}</p>
++          <p className="text-xs text-[#4A6357]">Runs</p>
+         </div>
+         <div>
+-          <p className="text-xl font-semibold text-white">
++          <p className="text-xl font-semibold text-[#14261F]">
+             {stats.balls_faced}
+           </p>
+-          <p className="text-xs text-slate-500">Balls faced</p>
++          <p className="text-xs text-[#4A6357]">Balls faced</p>
+         </div>
+         <div>
+-          <p className="text-xl font-semibold text-white">{stats.fours}</p>
+-          <p className="text-xs text-slate-500">Fours</p>
++          <p className="text-xl font-semibold text-[#14261F]">{stats.fours}</p>
++          <p className="text-xs text-[#4A6357]">Fours</p>
+         </div>
+         <div>
+-          <p className="text-xl font-semibold text-white">{stats.sixes}</p>
+-          <p className="text-xs text-slate-500">Sixes</p>
++          <p className="text-xl font-semibold text-[#14261F]">{stats.sixes}</p>
++          <p className="text-xs text-[#4A6357]">Sixes</p>
+         </div>
+       </div>
+     </div>
+@@ -167,9 +167,9 @@ function PlayerProfileContent() {
+ 
+   if (loading) {
+     return (
+-      <main className="min-h-screen bg-slate-950 px-6 py-12 text-white">
++      <main className="min-h-screen bg-[#F7F4EE] px-6 py-12 text-[#14261F]">
+         <div className="mx-auto max-w-6xl">
+-          <p className="animate-pulse text-slate-400">
++          <p className="animate-pulse text-[#4A6357]">
+             Loading player intelligence...
+           </p>
+         </div>
+@@ -179,12 +179,12 @@ function PlayerProfileContent() {
+ 
+   if (error || !profile) {
+     return (
+-      <main className="min-h-screen bg-slate-950 px-6 py-12 text-white">
++      <main className="min-h-screen bg-[#F7F4EE] px-6 py-12 text-[#14261F]">
+         <div className="mx-auto max-w-6xl">
+-          <p className="text-red-400">{error || "Player not found."}</p>
++          <p className="text-[#9B2C2C]">{error || "Player not found."}</p>
+           <Link
+             href="/"
+-            className="mt-6 inline-block text-sm text-blue-400 hover:text-blue-300"
++            className="mt-6 inline-block text-sm text-[#1B5E43] hover:text-[#17553C]"
+           >
+             ← Back to dashboard
+           </Link>
+@@ -214,64 +214,64 @@ function PlayerProfileContent() {
+     : 1;
+ 
+   return (
+-    <main className="min-h-screen bg-slate-950 px-6 py-8 text-white">
++    <main className="min-h-screen bg-[#F7F4EE] px-6 py-8 text-[#14261F]">
+       <div className="mx-auto max-w-6xl">
+ 
+         <Link
+           href="/"
+-          className="text-sm text-slate-400 transition hover:text-white"
++          className="text-sm text-[#4A6357] transition hover:text-[#14261F]"
+         >
+           ← Back to dashboard
+         </Link>
+ 
+         {/* Player profile */}
+-        <section className="mt-8 rounded-2xl border border-slate-800 bg-gradient-to-br from-slate-900 to-slate-950 p-7">
++        <section className="mt-8 rounded-2xl border border-[#E3DCCD] bg-gradient-to-br from-[#F7F4EE] to-[#F7F4EE] p-7">
+           <div className="flex flex-col gap-5 md:flex-row md:items-center md:justify-between">
+             <div>
+-              <p className="text-xs font-semibold uppercase tracking-[0.2em] text-blue-400">
++              <p className="text-xs font-semibold uppercase tracking-[0.2em] text-[#1B5E43]">
+                 CricIQ · Player Intelligence
+               </p>
+ 
+-              <h1 className="mt-3 text-4xl font-bold tracking-tight">
++              <h1 className="font-serif mt-3 text-4xl font-bold tracking-tight">
+                 {displayName}
+               </h1>
+ 
+-              <p className="mt-3 text-sm text-slate-400">
++              <p className="mt-3 text-sm text-[#4A6357]">
+                 {profile.country || "Country unavailable"}
+                 {" · "}
+                 {profile.playing_role || "Role unavailable"}
+               </p>
+             </div>
+ 
+-            <div className="rounded-xl border border-slate-700 bg-slate-950/70 px-5 py-4">
+-              <p className="text-xs text-slate-500">PLAYER ID</p>
++            <div className="rounded-xl border border-[#DCD4C4] bg-[#F7F4EE]/70 px-5 py-4">
++              <p className="text-xs text-[#4A6357]">PLAYER ID</p>
+               <p className="mt-1 text-xl font-semibold">{profile.id}</p>
+             </div>
+           </div>
+ 
+-          <div className="mt-7 grid gap-4 border-t border-slate-800 pt-6 sm:grid-cols-3">
++          <div className="mt-7 grid gap-4 border-t border-[#E3DCCD] pt-6 sm:grid-cols-3">
+             <div>
+-              <p className="text-xs text-slate-500">Batting style</p>
++              <p className="text-xs text-[#4A6357]">Batting style</p>
+               <p className="mt-1 text-sm font-medium">
+                 {profile.batting_style || "Not available"}
+               </p>
+             </div>
+ 
+             <div>
+-              <p className="text-xs text-slate-500">Bowling style</p>
++              <p className="text-xs text-[#4A6357]">Bowling style</p>
+               <p className="mt-1 text-sm font-medium">
+                 {profile.bowling_style || "Not available"}
+               </p>
+             </div>
+ 
+             <div>
+-              <p className="text-xs text-slate-500">Profile source</p>
++              <p className="text-xs text-[#4A6357]">Profile source</p>
+               {profile.source_url ? (
+                 <a
+                   href={profile.source_url}
+                   target="_blank"
+                   rel="noopener noreferrer"
+-                  className="mt-1 inline-block text-sm font-medium text-blue-400 hover:text-blue-300"
++                  className="mt-1 inline-block text-sm font-medium text-[#1B5E43] hover:text-[#17553C]"
+                 >
+                   {profile.profile_source || "View source"} ↗
+                 </a>
+@@ -287,8 +287,8 @@ function PlayerProfileContent() {
+         {/* Batting intelligence */}
+         <section className="mt-10">
+           <div className="mb-5">
+-            <h2 className="text-xl font-semibold">Batting Intelligence</h2>
+-            <p className="mt-1 text-xs text-slate-500">
++            <h2 className="font-serif text-xl font-semibold">Batting Intelligence</h2>
++            <p className="mt-1 text-xs text-[#4A6357]">
+               T20 · IPL historical dataset
+             </p>
+           </div>
+@@ -305,7 +305,7 @@ function PlayerProfileContent() {
+               <StatCard label="Boundary %" value={`${formatValue(batting.boundary_percentage)}%`} />
+             </div>
+           ) : (
+-            <p className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-sm text-slate-400">
++            <p className="rounded-xl border border-[#E3DCCD] bg-white p-5 text-sm text-[#4A6357]">
+               Batting statistics are not available for this player.
+             </p>
+           )}
+@@ -314,8 +314,8 @@ function PlayerProfileContent() {
+         {/* Bowling intelligence */}
+         <section className="mt-10">
+           <div className="mb-5">
+-            <h2 className="text-xl font-semibold">Bowling Intelligence</h2>
+-            <p className="mt-1 text-xs text-slate-500">
++            <h2 className="font-serif text-xl font-semibold">Bowling Intelligence</h2>
++            <p className="mt-1 text-xs text-[#4A6357]">
+               T20 · IPL historical dataset
+             </p>
+           </div>
+@@ -332,7 +332,7 @@ function PlayerProfileContent() {
+               <StatCard label="Legal balls" value={bowling.legal_balls} />
+             </div>
+           ) : (
+-            <p className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-sm text-slate-400">
++            <p className="rounded-xl border border-[#E3DCCD] bg-white p-5 text-sm text-[#4A6357]">
+               Bowling statistics are not available for this player.
+             </p>
+           )}
+@@ -342,13 +342,13 @@ function PlayerProfileContent() {
+ {/* Player strengths and weaknesses */}
+ <section className="mt-12">
+   <div className="mb-5">
+-    <p className="text-xs font-semibold uppercase tracking-[0.2em] text-blue-400">
++    <p className="text-xs font-semibold uppercase tracking-[0.2em] text-[#1B5E43]">
+       Performance Intelligence
+     </p>
+-    <h2 className="mt-2 text-2xl font-bold">
++    <h2 className="font-serif mt-2 text-2xl font-bold">
+       Strengths & Weaknesses
+     </h2>
+-    <p className="mt-1 text-sm text-slate-500">
++    <p className="mt-1 text-sm text-[#4A6357]">
+       Statistical insights generated from the available T20 dataset.
+     </p>
+   </div>
+@@ -385,9 +385,9 @@ function PlayerProfileContent() {
+         ].map((group) => (
+           <div
+             key={group.title}
+-            className="rounded-2xl border border-slate-800 bg-slate-900/70 p-6"
++            className="rounded-2xl border border-[#E3DCCD] bg-white p-6"
+           >
+-            <h3 className="mb-4 text-lg font-semibold text-white">
++            <h3 className="mb-4 text-lg font-semibold text-[#14261F]">
+               {group.title}
+             </h3>
+ 
+@@ -396,16 +396,16 @@ function PlayerProfileContent() {
+                 {group.items.map((item, index) => (
+                   <div
+                     key={`${item.metric}-${index}`}
+-                    className="rounded-xl border border-slate-800 bg-slate-950/70 p-4"
++                    className="rounded-xl border border-[#E3DCCD] bg-[#F7F4EE]/70 p-4"
+                   >
+                     <div className="flex flex-wrap items-center justify-between gap-2">
+-                      <h4 className="font-semibold text-white">
++                      <h4 className="font-semibold text-[#14261F]">
+                         {item.title}
+                       </h4>
+                       <span
+                         className={`rounded-full px-2.5 py-1 text-xs font-medium ${
+                           group.color === "emerald"
+-                            ? "bg-emerald-500/10 text-emerald-400"
++                            ? "bg-[#A84A22]/10 text-[#A84A22]"
+                             : "bg-rose-500/10 text-rose-400"
+                         }`}
+                       >
+@@ -415,15 +415,15 @@ function PlayerProfileContent() {
+                       </span>
+                     </div>
+ 
+-                    <p className="mt-2 text-sm leading-6 text-slate-400">
++                    <p className="mt-2 text-sm leading-6 text-[#4A6357]">
+                       {item.description}
+                     </p>
+ 
+-                    <div className="mt-3 flex items-center justify-between gap-3 border-t border-slate-800 pt-3">
+-                      <span className="text-xs text-slate-500">
++                    <div className="mt-3 flex items-center justify-between gap-3 border-t border-[#E3DCCD] pt-3">
++                      <span className="text-xs text-[#4A6357]">
+                         {item.metric.replaceAll("_", " ")}
+                       </span>
+-                      <span className="text-sm font-semibold text-white">
++                      <span className="text-sm font-semibold text-[#14261F]">
+                         {item.value.toFixed(2)}
+                         {item.metric.includes("percentage") ||
+                         item.metric.includes("dot_ball_percentage")
+@@ -435,14 +435,14 @@ function PlayerProfileContent() {
+                 ))}
+               </div>
+             ) : (
+-              <p className="text-sm text-slate-500">{group.empty}</p>
++              <p className="text-sm text-[#4A6357]">{group.empty}</p>
+             )}
+           </div>
+         ))}
+       </div>
+ 
+-      <div className="mt-5 rounded-2xl border border-slate-800 bg-slate-900/70 p-6">
+-        <h3 className="text-lg font-semibold text-white">
++      <div className="mt-5 rounded-2xl border border-[#E3DCCD] bg-white p-6">
++        <h3 className="text-lg font-semibold text-[#14261F]">
+           Additional Observations
+         </h3>
+ 
+@@ -451,36 +451,36 @@ function PlayerProfileContent() {
+             {insights.observations.map((item, index) => (
+               <div
+                 key={`${item.metric}-${index}`}
+-                className="rounded-xl bg-slate-950/70 p-4"
++                className="rounded-xl bg-[#F7F4EE]/70 p-4"
+               >
+                 <div className="flex flex-wrap items-center justify-between gap-2">
+-                  <h4 className="font-medium text-white">{item.title}</h4>
+-                  <span className="text-xs text-amber-400">
++                  <h4 className="font-medium text-[#14261F]">{item.title}</h4>
++                  <span className="text-xs text-[#A84A22]">
+                     {item.evidence_level.replaceAll("_", " ")}
+                   </span>
+                 </div>
+-                <p className="mt-2 text-sm leading-6 text-slate-400">
++                <p className="mt-2 text-sm leading-6 text-[#4A6357]">
+                   {item.description}
+                 </p>
+               </div>
+             ))}
+           </div>
+         ) : (
+-          <p className="mt-3 text-sm text-slate-500">
++          <p className="mt-3 text-sm text-[#4A6357]">
+             No additional observations for this player.
+           </p>
+         )}
+       </div>
+ 
+-      <p className="mt-4 text-xs leading-6 text-slate-500">
++      <p className="mt-4 text-xs leading-6 text-[#4A6357]">
+         These insights use heuristic thresholds and the currently loaded
+         Cricsheet dataset. They are statistical indicators, not definitive
+         judgements of a player's ability.
+       </p>
+     </>
+   ) : (
+-    <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
+-      <p className="text-sm text-slate-400">
++    <div className="rounded-xl border border-[#E3DCCD] bg-white p-5">
++      <p className="text-sm text-[#4A6357]">
+         Player insights are currently unavailable.
+       </p>
+     </div>
+@@ -491,11 +491,11 @@ function PlayerProfileContent() {
+         {/* Shot analysis */}
+         <section className="mt-12">
+           <div className="mb-5">
+-            <p className="text-xs font-semibold uppercase tracking-[0.2em] text-blue-400">
++            <p className="text-xs font-semibold uppercase tracking-[0.2em] text-[#1B5E43]">
+               Advanced Analytics
+             </p>
+-            <h2 className="mt-2 text-2xl font-bold">Shot Analysis</h2>
+-            <p className="mt-1 text-sm text-slate-500">
++            <h2 className="font-serif mt-2 text-2xl font-bold">Shot Analysis</h2>
++            <p className="mt-1 text-sm text-[#4A6357]">
+               Scoring patterns and performance across T20 innings phases.
+             </p>
+           </div>
+@@ -522,9 +522,9 @@ function PlayerProfileContent() {
+               </div>
+ 
+               {/* Run distribution */}
+-              <div className="mt-6 rounded-2xl border border-slate-800 bg-slate-900/70 p-6">
++              <div className="mt-6 rounded-2xl border border-[#E3DCCD] bg-white p-6">
+                 <h3 className="text-lg font-semibold">Run Distribution</h3>
+-                <p className="mt-1 text-xs text-slate-500">
++                <p className="mt-1 text-xs text-[#4A6357]">
+                   Number of deliveries grouped by runs scored
+                 </p>
+ 
+@@ -537,15 +537,15 @@ function PlayerProfileContent() {
+                     return (
+                       <div key={item.key}>
+                         <div className="mb-2 flex items-center justify-between text-sm">
+-                          <span className="text-slate-300">{item.label}</span>
+-                          <span className="font-semibold text-white">
++                          <span className="text-[#33544A]">{item.label}</span>
++                          <span className="font-semibold text-[#14261F]">
+                             {count.toLocaleString("en-IN")}
+                           </span>
+                         </div>
+ 
+-                        <div className="h-2.5 overflow-hidden rounded-full bg-slate-800">
++                        <div className="h-2.5 overflow-hidden rounded-full bg-[#EFE9DE]">
+                           <div
+-                            className="h-full rounded-full bg-blue-500 transition-all"
++                            className="h-full rounded-full bg-[#1B5E43] transition-all text-[#F7F4EE]"
+                             style={{ width: `${percentage}%` }}
+                           />
+                         </div>
+@@ -593,28 +593,28 @@ function PlayerProfileContent() {
+               </div>
+ 
+               {/* Data availability */}
+-              <div className="mt-6 rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+-                <h3 className="font-semibold text-white">
++              <div className="mt-6 rounded-xl border border-[#E3DCCD] bg-white p-5">
++                <h3 className="font-semibold text-[#14261F]">
+                   Shot Tracking Availability
+                 </h3>
+ 
+                 <div className="mt-4 grid gap-3 sm:grid-cols-2">
+-                  <div className="flex items-center justify-between rounded-lg bg-slate-950 p-3">
+-                    <span className="text-sm text-slate-400">
++                  <div className="flex items-center justify-between rounded-lg bg-[#F7F4EE] p-3">
++                    <span className="text-sm text-[#4A6357]">
+                       Shot coordinates
+                     </span>
+-                    <span className="text-sm font-medium text-amber-400">
++                    <span className="text-sm font-medium text-[#A84A22]">
+                       {shotAnalysis.shot_coordinates_available
+                         ? "Available"
+                         : "Not available"}
+                     </span>
+                   </div>
+ 
+-                  <div className="flex items-center justify-between rounded-lg bg-slate-950 p-3">
+-                    <span className="text-sm text-slate-400">
++                  <div className="flex items-center justify-between rounded-lg bg-[#F7F4EE] p-3">
++                    <span className="text-sm text-[#4A6357]">
+                       Shot direction
+                     </span>
+-                    <span className="text-sm font-medium text-amber-400">
++                    <span className="text-sm font-medium text-[#A84A22]">
+                       {shotAnalysis.shot_direction_available
+                         ? "Available"
+                         : "Not available"}
+@@ -622,20 +622,20 @@ function PlayerProfileContent() {
+                   </div>
+                 </div>
+ 
+-                <p className="mt-4 text-xs leading-6 text-slate-500">
++                <p className="mt-4 text-xs leading-6 text-[#4A6357]">
+                   Wagon wheels and shot-direction visualisations require
+                   actual shot-location data. CricIQ will not generate
+                   misleading shot maps when those coordinates are unavailable.
+                 </p>
+               </div>
+ 
+-              <p className="mt-4 text-xs text-slate-500">
++              <p className="mt-4 text-xs text-[#4A6357]">
+                 Dataset: {shotAnalysis.dataset_scope}
+               </p>
+             </>
+           ) : (
+-            <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
+-              <p className="text-sm text-slate-400">
++            <div className="rounded-xl border border-[#E3DCCD] bg-white p-5">
++              <p className="text-sm text-[#4A6357]">
+                 Shot analysis is currently unavailable for this player.
+               </p>
+             </div>
+@@ -643,11 +643,11 @@ function PlayerProfileContent() {
+         </section>
+ 
+         {/* Dataset coverage */}
+-        <div className="mt-10 rounded-xl border border-amber-900/40 bg-amber-950/20 p-5">
+-          <p className="text-sm font-medium text-amber-300">
++        <div className="mt-10 rounded-xl border border-[#A84A22]/30/40 bg-[#A84A22]/[0.08]/20 p-5">
++          <p className="text-sm font-medium text-[#A84A22]">
+             Dataset coverage note
+           </p>
+-          <p className="mt-2 text-xs leading-6 text-slate-400">
++          <p className="mt-2 text-xs leading-6 text-[#4A6357]">
+             These statistics are calculated from CricIQ's currently ingested
+             Cricsheet IPL ball-by-ball dataset. They represent the available
+             IPL historical records, not the player's complete career across
+@@ -665,9 +665,9 @@ export default function PlayerProfilePage() {
+   return (
+     <Suspense
+       fallback={
+-        <main className="min-h-screen bg-slate-950 px-6 py-12 text-white">
++        <main className="min-h-screen bg-[#F7F4EE] px-6 py-12 text-[#14261F]">
+           <div className="mx-auto max-w-6xl">
+-            <p className="animate-pulse text-slate-400">
++            <p className="animate-pulse text-[#4A6357]">
+               Loading player intelligence...
+             </p>
+           </div>
+diff --git a/frontend/app/players/page.tsx b/frontend/app/players/page.tsx
+new file mode 100644
+index 0000000..8faf54e
+--- /dev/null
++++ b/frontend/app/players/page.tsx
+@@ -0,0 +1,269 @@
++"use client";
++
++import { useEffect, useState } from "react";
++import Link from "next/link";
++
++import {
++  getInsights,
++  searchPlayers,
++  type Insights,
++  type PlayerSearchResult,
++} from "@/lib/api";
++
++const CARD = "rounded-xl border border-[#E3DCCD] bg-white";
++
++export default function PlayersPage() {
++  const [query, setQuery] = useState("");
++  const [results, setResults] = useState<PlayerSearchResult[]>([]);
++  const [searching, setSearching] = useState(false);
++  const [searchError, setSearchError] = useState("");
++  const [insights, setInsights] = useState<Insights | null>(null);
++  const [error, setError] = useState("");
++
++  useEffect(() => {
++    let cancelled = false;
++
++    getInsights(10)
++      .then((data) => {
++        if (!cancelled) setInsights(data);
++      })
++      .catch(() => {
++        if (!cancelled) {
++          setError(
++            "Unable to load player leaders. Check that the backend is running."
++          );
++        }
++      });
++
++    return () => {
++      cancelled = true;
++    };
++  }, []);
++
++  useEffect(() => {
++    const term = query.trim();
++
++    if (term.length < 2) return;
++
++    let cancelled = false;
++    const timer = window.setTimeout(() => {
++      setSearching(true);
++
++      searchPlayers(term)
++        .then((data) => {
++          if (cancelled) return;
++          setResults(data);
++          setSearchError("");
++        })
++        .catch(() => {
++          if (!cancelled) setSearchError("Player search failed.");
++        })
++        .finally(() => {
++          if (!cancelled) setSearching(false);
++        });
++    }, 300);
++
++    return () => {
++      cancelled = true;
++      window.clearTimeout(timer);
++    };
++  }, [query]);
++
++  const term = query.trim();
++
++  return (
++    <main className="min-h-screen bg-[#F7F4EE] text-[#1F3A30]">
++      <div className="mx-auto max-w-5xl px-5 py-10">
++        <Link
++          href="/"
++          className="text-sm text-[#1B5E43] underline-offset-4 hover:underline"
++        >
++          ← Overview
++        </Link>
++
++        <header className="mt-6">
++          <p className="text-xs uppercase tracking-[0.2em] text-[#4A6357]">
++            Players
++          </p>
++          <h1 className="font-serif mt-1 font-serif text-3xl tracking-tight text-[#14261F] md:text-4xl">
++            Player intelligence
++          </h1>
++          <p className="mt-2 max-w-2xl text-sm text-[#4A6357]">
++            Search the players in the database, or start from the leading
++            figures below. Every number is counted from stored deliveries.
++          </p>
++        </header>
++
++        {error && (
++          <p className="mt-6 rounded-lg border border-[#9B2C2C]/30 bg-[#9B2C2C]/[0.06] px-4 py-3 text-sm text-[#9B2C2C]">
++            {error}
++          </p>
++        )}
++
++        <section className={`${CARD} mt-6 p-5`}>
++          <label
++            htmlFor="player-search"
++            className="block text-xs uppercase tracking-wider text-[#4A6357]"
++          >
++            Search
++          </label>
++
++          <div className="relative mt-2">
++            <input
++              id="player-search"
++              value={query}
++              onChange={(event) => setQuery(event.target.value)}
++              placeholder="Player name, e.g. Virat Kohli"
++              className="w-full rounded-lg border border-[#DCD4C4] bg-[#FBF8F2] px-4 py-3 text-sm text-[#14261F] outline-none placeholder:text-[#55705F] focus:border-[#1B5E43]"
++            />
++            {query && (
++              <button
++                type="button"
++                onClick={() => setQuery("")}
++                className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-[#4A6357] hover:text-[#14261F]"
++              >
++                Clear
++              </button>
++            )}
++          </div>
++
++          <p className="mt-2 text-xs text-[#4A6357]">
++            Two characters or more. Profile details appear when available.
++          </p>
++
++          {searching && (
++            <p className="mt-4 text-sm text-[#1B5E43]">Searching…</p>
++          )}
++
++          {searchError && (
++            <p className="mt-4 text-sm text-[#9B2C2C]">{searchError}</p>
++          )}
++
++          {term.length >= 2 && !searching && !searchError && (
++            <div className="mt-4 overflow-x-auto">
++              <table className="w-full min-w-[560px] text-left text-sm">
++                <thead>
++                  <tr className="border-b border-[#E3DCCD] text-xs uppercase tracking-wider text-[#4A6357]">
++                    <th className="pb-2 font-medium">Player</th>
++                    <th className="pb-2 font-medium">Country</th>
++                    <th className="pb-2 font-medium">Batting</th>
++                    <th className="pb-2 font-medium">Bowling</th>
++                    <th className="pb-2 font-medium">Role</th>
++                  </tr>
++                </thead>
++
++                <tbody>
++                  {results.map((player) => (
++                    <tr
++                      key={player.id}
++                      className="border-b border-[#EDE7DA] last:border-0"
++                    >
++                      <td className="py-3">
++                        <Link
++                          href={`/players/${player.id}`}
++                          className="font-medium text-[#14261F] underline-offset-4 hover:underline"
++                        >
++                          {player.display_name || player.full_name}
++                        </Link>
++                      </td>
++                      <td className="py-3 text-[#4A6357]">
++                        {player.country || "—"}
++                      </td>
++                      <td className="py-3 text-[#4A6357]">
++                        {player.batting_style || "—"}
++                      </td>
++                      <td className="py-3 text-[#4A6357]">
++                        {player.bowling_style || "—"}
++                      </td>
++                      <td className="py-3 text-[#4A6357]">
++                        {player.playing_role || "—"}
++                      </td>
++                    </tr>
++                  ))}
++                </tbody>
++              </table>
++
++              {results.length === 0 && (
++                <p className="py-6 text-sm text-[#4A6357]">
++                  No players match that name.
++                </p>
++              )}
++            </div>
++          )}
++        </section>
++
++        <section className="mt-8 grid grid-cols-1 gap-5 md:grid-cols-2">
++          <div className={`${CARD} p-5`}>
++            <h2 className="font-serif text-lg tracking-tight text-[#14261F]">
++              Most runs
++            </h2>
++            <p className="mt-1 mb-3 text-xs text-[#4A6357]">
++              Sum of batter runs across every delivery stored
++            </p>
++
++            {insights?.leading_run_scorers.length ? (
++              <ol className="divide-y divide-[#EDE7DA]">
++                {insights.leading_run_scorers.map((player, index) => (
++                  <li
++                    key={player.player_id}
++                    className="flex items-baseline justify-between gap-3 py-2.5"
++                  >
++                    <span className="min-w-0 truncate text-sm text-[#1F3A30]">
++                      <span className="mr-2 text-xs tabular-nums text-[#4A6357]">
++                        {index + 1}
++                      </span>
++                      {player.player_name}
++                    </span>
++                    <span className="shrink-0 text-sm tabular-nums text-[#14261F]">
++                      {player.runs}
++                      <span className="ml-2 text-xs text-[#4A6357]">
++                        {player.balls} balls
++                      </span>
++                    </span>
++                  </li>
++                ))}
++              </ol>
++            ) : (
++              <p className="py-4 text-sm text-[#4A6357]">No deliveries yet.</p>
++            )}
++          </div>
++
++          <div className={`${CARD} p-5`}>
++            <h2 className="font-serif text-lg tracking-tight text-[#14261F]">
++              Most wickets
++            </h2>
++            <p className="mt-1 mb-3 text-xs text-[#4A6357]">
++              Bowler-credited dismissals only
++            </p>
++
++            {insights?.leading_wicket_takers.length ? (
++              <ol className="divide-y divide-[#EDE7DA]">
++                {insights.leading_wicket_takers.map((bowler, index) => (
++                  <li
++                    key={bowler.player_id}
++                    className="flex items-baseline justify-between gap-3 py-2.5"
++                  >
++                    <span className="min-w-0 truncate text-sm text-[#1F3A30]">
++                      <span className="mr-2 text-xs tabular-nums text-[#4A6357]">
++                        {index + 1}
++                      </span>
++                      {bowler.player_name}
++                    </span>
++                    <span className="shrink-0 text-sm tabular-nums text-[#14261F]">
++                      {bowler.wickets}
++                      <span className="ml-2 text-xs text-[#4A6357]">
++                        {bowler.overs} ov
++                      </span>
++                    </span>
++                  </li>
++                ))}
++              </ol>
++            ) : (
++              <p className="py-4 text-sm text-[#4A6357]">No deliveries yet.</p>
++            )}
++          </div>
++        </section>
++      </div>
++    </main>
++  );
++}
+diff --git a/frontend/app/shot-analysis/page.tsx b/frontend/app/shot-analysis/page.tsx
+index 962b072..2828d71 100644
+--- a/frontend/app/shot-analysis/page.tsx
++++ b/frontend/app/shot-analysis/page.tsx
+@@ -104,26 +104,26 @@ export default function ShotAnalysisPage() {
+   ] as const;
+ 
+   return (
+-    <main className="min-h-screen bg-[#080d19] text-white px-5 py-8 md:px-10">
++    <main className="min-h-screen bg-[#F7F4EE] text-[#14261F] px-5 py-8 md:px-10">
+       <div className="max-w-7xl mx-auto space-y-8">
+ 
+         <header>
+-          <p className="text-sm uppercase tracking-[0.3em] text-cyan-400">
++          <p className="text-sm uppercase tracking-[0.3em] text-[#1B5E43]">
+             CricIQ Analytics
+           </p>
+-          <h1 className="text-3xl md:text-4xl font-bold mt-3">
++          <h1 className="font-serif text-3xl md:text-4xl font-bold mt-3">
+             Shot Analysis
+           </h1>
+-          <p className="text-slate-400 mt-2">
++          <p className="text-[#4A6357] mt-2">
+             Explore batting patterns and scoring performance.
+           </p>
+         </header>
+ 
+-        <section className="rounded-2xl border border-slate-800 bg-[#111827] p-5">
++        <section className="rounded-2xl border border-[#E3DCCD] bg-white p-5">
+           <div className="grid md:grid-cols-2 gap-5">
+ 
+             <div className="relative">
+-              <label className="block text-sm text-slate-400 mb-2">
++              <label className="block text-sm text-[#4A6357] mb-2">
+                 Search player
+               </label>
+ 
+@@ -135,21 +135,21 @@ export default function ShotAnalysisPage() {
+                   setAnalysis(null);
+                 }}
+                 placeholder="Enter player name..."
+-                className="w-full rounded-xl bg-[#080d19] border border-slate-700 p-3 outline-none focus:border-cyan-400"
++                className="w-full rounded-xl bg-[#F7F4EE] border border-[#DCD4C4] p-3 outline-none focus:border-[#1B5E43]"
+               />
+ 
+               {players.length > 0 && (
+-                <div className="absolute z-20 top-full mt-2 w-full rounded-xl border border-slate-700 bg-[#172033] shadow-xl max-h-60 overflow-y-auto">
++                <div className="absolute z-20 top-full mt-2 w-full rounded-xl border border-[#DCD4C4] bg-[#FBF8F2] shadow-xl max-h-60 overflow-y-auto">
+                   {players.map((player) => (
+                     <button
+                       key={player.id}
+                       onClick={() => analysePlayer(player)}
+-                      className="w-full text-left p-3 hover:bg-slate-700 border-b border-slate-700 last:border-0"
++                      className="w-full text-left p-3 hover:bg-[#DCD4C4] border-b border-[#DCD4C4] last:border-0"
+                     >
+                       <span className="block font-medium">
+                         {player.display_name || player.full_name}
+                       </span>
+-                      <span className="text-xs text-slate-400">
++                      <span className="text-xs text-[#4A6357]">
+                         {player.country || "Player"}
+                       </span>
+                     </button>
+@@ -159,7 +159,7 @@ export default function ShotAnalysisPage() {
+             </div>
+ 
+             <div>
+-              <label className="block text-sm text-slate-400 mb-2">
++              <label className="block text-sm text-[#4A6357] mb-2">
+                 Match format
+               </label>
+               <div className="flex gap-2">
+@@ -169,8 +169,8 @@ export default function ShotAnalysisPage() {
+                     onClick={() => changeFormat(item)}
+                     className={`flex-1 rounded-xl p-3 border ${
+                       format === item
+-                        ? "bg-cyan-500/20 border-cyan-400 text-cyan-300"
+-                        : "bg-[#080d19] border-slate-700 text-slate-400"
++                        ? "bg-[#1B5E43]/20 border-[#1B5E43] text-[#1B5E43]"
++                        : "bg-[#F7F4EE] border-[#DCD4C4] text-[#4A6357]"
+                     }`}
+                   >
+                     {item}
+@@ -186,20 +186,20 @@ export default function ShotAnalysisPage() {
+               else setError("Select a player from the search results.");
+             }}
+             disabled={loading || !selectedPlayer}
+-            className="mt-5 rounded-xl bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 font-semibold px-6 py-3"
++            className="mt-5 rounded-xl bg-[#1B5E43] hover:bg-[#1B5E43] disabled:opacity-40 text-[#F7F4EE] font-semibold px-6 py-3"
+           >
+             {loading ? "Analysing..." : "Analyse Player"}
+           </button>
+         </section>
+ 
+         {error && (
+-          <div className="rounded-xl border border-red-500/30 bg-red-500/10 text-red-300 p-4">
++          <div className="rounded-xl border border-[#9B2C2C]/30 bg-[#9B2C2C]/[0.07] text-[#9B2C2C] p-4">
+             {error}
+           </div>
+         )}
+ 
+         {loading && (
+-          <p className="text-cyan-300 animate-pulse">
++          <p className="text-[#1B5E43] animate-pulse">
+             Calculating batting analytics...
+           </p>
+         )}
+@@ -207,7 +207,7 @@ export default function ShotAnalysisPage() {
+         {analysis && (
+           <>
+             <section>
+-              <h2 className="text-xl font-semibold mb-4">
++              <h2 className="font-serif text-xl font-semibold mb-4">
+                 {analysis.player_name} — {analysis.match_format}
+               </h2>
+ 
+@@ -220,10 +220,10 @@ export default function ShotAnalysisPage() {
+                 ].map(([label, value]) => (
+                   <div
+                     key={label}
+-                    className="rounded-2xl border border-slate-800 bg-[#111827] p-5"
++                    className="rounded-2xl border border-[#E3DCCD] bg-white p-5"
+                   >
+-                    <p className="text-sm text-slate-400">{label}</p>
+-                    <p className="text-2xl md:text-3xl font-bold mt-2 text-cyan-300">
++                    <p className="text-sm text-[#4A6357]">{label}</p>
++                    <p className="text-2xl md:text-3xl font-bold mt-2 text-[#1B5E43]">
+                       {value}
+                     </p>
+                   </div>
+@@ -233,7 +233,7 @@ export default function ShotAnalysisPage() {
+ 
+             <section className="grid lg:grid-cols-2 gap-5">
+ 
+-              <div className="rounded-2xl border border-slate-800 bg-[#111827] p-6">
++              <div className="rounded-2xl border border-[#E3DCCD] bg-white p-6">
+                 <h2 className="text-lg font-semibold mb-6">
+                   Runs Distribution
+                 </h2>
+@@ -242,7 +242,7 @@ export default function ShotAnalysisPage() {
+                   {distributionItems.map((item) => (
+                     <div key={item.label}>
+                       <div className="flex justify-between text-sm mb-2">
+-                        <span className="text-slate-300">
++                        <span className="text-[#33544A]">
+                           {item.label}
+                         </span>
+                         <span className="font-semibold">
+@@ -250,9 +250,9 @@ export default function ShotAnalysisPage() {
+                         </span>
+                       </div>
+ 
+-                      <div className="h-3 bg-slate-800 rounded-full overflow-hidden">
++                      <div className="h-3 bg-[#EFE9DE] rounded-full overflow-hidden">
+                         <div
+-                          className="h-full bg-cyan-400 rounded-full"
++                          className="h-full bg-[#1B5E43] rounded-full text-[#F7F4EE]"
+                           style={{
+                             width: `${(item.value / maxDistribution) * 100}%`,
+                           }}
+@@ -263,28 +263,28 @@ export default function ShotAnalysisPage() {
+                 </div>
+               </div>
+ 
+-              <div className="rounded-2xl border border-slate-800 bg-[#111827] p-6">
++              <div className="rounded-2xl border border-[#E3DCCD] bg-white p-6">
+                 <h2 className="text-lg font-semibold mb-6">
+                   Boundary Analysis
+                 </h2>
+ 
+                 <div className="grid grid-cols-2 gap-4">
+-                  <div className="rounded-xl bg-[#080d19] p-5">
+-                    <p className="text-slate-400 text-sm">Boundary runs</p>
+-                    <p className="text-3xl font-bold text-cyan-300 mt-2">
++                  <div className="rounded-xl bg-[#F7F4EE] p-5">
++                    <p className="text-[#4A6357] text-sm">Boundary runs</p>
++                    <p className="text-3xl font-bold text-[#1B5E43] mt-2">
+                       {analysis.boundary_runs.toLocaleString()}
+                     </p>
+                   </div>
+ 
+-                  <div className="rounded-xl bg-[#080d19] p-5">
+-                    <p className="text-slate-400 text-sm">Balls faced</p>
++                  <div className="rounded-xl bg-[#F7F4EE] p-5">
++                    <p className="text-[#4A6357] text-sm">Balls faced</p>
+                     <p className="text-3xl font-bold mt-2">
+                       {analysis.balls_faced.toLocaleString()}
+                     </p>
+                   </div>
+ 
+-                  <div className="rounded-xl bg-[#080d19] p-5">
+-                    <p className="text-slate-400 text-sm">Four percentage</p>
++                  <div className="rounded-xl bg-[#F7F4EE] p-5">
++                    <p className="text-[#4A6357] text-sm">Four percentage</p>
+                     <p className="text-2xl font-bold mt-2">
+                       {analysis.total_runs > 0
+                         ? ((analysis.fours * 4 / analysis.total_runs) * 100).toFixed(1)
+@@ -292,8 +292,8 @@ export default function ShotAnalysisPage() {
+                     </p>
+                   </div>
+ 
+-                  <div className="rounded-xl bg-[#080d19] p-5">
+-                    <p className="text-slate-400 text-sm">Six percentage</p>
++                  <div className="rounded-xl bg-[#F7F4EE] p-5">
++                    <p className="text-[#4A6357] text-sm">Six percentage</p>
+                     <p className="text-2xl font-bold mt-2">
+                       {analysis.total_runs > 0
+                         ? ((analysis.sixes * 6 / analysis.total_runs) * 100).toFixed(1)
+@@ -304,8 +304,8 @@ export default function ShotAnalysisPage() {
+               </div>
+             </section>
+ 
+-            <section className="rounded-2xl border border-slate-800 bg-[#111827] p-6">
+-              <h2 className="text-xl font-semibold mb-6">
++            <section className="rounded-2xl border border-[#E3DCCD] bg-white p-6">
++              <h2 className="font-serif text-xl font-semibold mb-6">
+                 Performance by innings phase
+               </h2>
+ 
+@@ -316,19 +316,19 @@ export default function ShotAnalysisPage() {
+                   return (
+                     <div
+                       key={phase.key}
+-                      className="rounded-xl bg-[#080d19] border border-slate-800 p-5"
++                      className="rounded-xl bg-[#F7F4EE] border border-[#E3DCCD] p-5"
+                     >
+-                      <p className="font-semibold text-cyan-300">
++                      <p className="font-semibold text-[#1B5E43]">
+                         {phase.label}
+                       </p>
+-                      <p className="text-xs text-slate-500 mt-1">
++                      <p className="text-xs text-[#4A6357] mt-1">
+                         {phase.range}
+                       </p>
+ 
+                       <p className="text-3xl font-bold mt-5">
+                         {stats.runs.toLocaleString()}
+                       </p>
+-                      <p className="text-xs text-slate-400">
++                      <p className="text-xs text-[#4A6357]">
+                         Runs scored
+                       </p>
+ 
+@@ -337,7 +337,7 @@ export default function ShotAnalysisPage() {
+                           <p className="text-xl font-semibold">
+                             {stats.strike_rate.toFixed(2)}
+                           </p>
+-                          <p className="text-xs text-slate-400">
++                          <p className="text-xs text-[#4A6357]">
+                             Strike rate
+                           </p>
+                         </div>
+@@ -345,7 +345,7 @@ export default function ShotAnalysisPage() {
+                           <p className="text-xl font-semibold">
+                             {stats.balls_faced.toLocaleString()}
+                           </p>
+-                          <p className="text-xs text-slate-400">
++                          <p className="text-xs text-[#4A6357]">
+                             Balls faced
+                           </p>
+                         </div>
+@@ -353,13 +353,13 @@ export default function ShotAnalysisPage() {
+                           <p className="text-xl font-semibold">
+                             {stats.fours}
+                           </p>
+-                          <p className="text-xs text-slate-400">Fours</p>
++                          <p className="text-xs text-[#4A6357]">Fours</p>
+                         </div>
+                         <div>
+                           <p className="text-xl font-semibold">
+                             {stats.sixes}
+                           </p>
+-                          <p className="text-xs text-slate-400">Sixes</p>
++                          <p className="text-xs text-[#4A6357]">Sixes</p>
+                         </div>
+                       </div>
+                     </div>
+@@ -368,11 +368,11 @@ export default function ShotAnalysisPage() {
+               </div>
+             </section>
+ 
+-            <section className="rounded-2xl border border-amber-500/30 bg-amber-500/5 p-5">
+-              <h2 className="font-semibold text-amber-300">
++            <section className="rounded-2xl border border-[#A84A22]/30 bg-[#A84A22]/5 p-5">
++              <h2 className="font-semibold text-[#A84A22]">
+                 Data transparency
+               </h2>
+-              <p className="text-sm text-slate-300 mt-2">
++              <p className="text-sm text-[#33544A] mt-2">
+                 {analysis.dataset_scope}. Actual shot coordinates and
+                 shot directions are not available in this dataset.
+                 CricIQ reports verified scoring statistics and does
+diff --git a/frontend/app/teams/page.tsx b/frontend/app/teams/page.tsx
+index 34b9b70..8d8bfe3 100644
+--- a/frontend/app/teams/page.tsx
++++ b/frontend/app/teams/page.tsx
+@@ -113,31 +113,31 @@ export default function TeamsPage() {
+     teams.find((team) => team.id === opponentTeam)?.name ?? "Select opponent";
+ 
+   return (
+-    <main className="min-h-screen bg-[#080d18] text-white">
++    <main className="min-h-screen bg-[#F7F4EE] text-[#14261F]">
+       <div className="mx-auto max-w-7xl px-5 py-10">
+         <div className="mb-8">
+           <Link
+             href="/"
+-            className="text-sm text-slate-400 hover:text-white"
++            className="text-sm text-[#4A6357] hover:text-[#14261F]"
+           >
+             ← Back to Dashboard
+           </Link>
+ 
+           <div className="mt-6 flex flex-col justify-between gap-4 md:flex-row md:items-end">
+             <div>
+-              <p className="text-sm font-semibold uppercase tracking-[0.25em] text-cyan-400">
++              <p className="text-sm font-semibold uppercase tracking-[0.25em] text-[#1B5E43]">
+                 CricIQ Analytics
+               </p>
+-              <h1 className="mt-2 text-4xl font-bold tracking-tight md:text-5xl">
++              <h1 className="font-serif mt-2 text-4xl font-bold tracking-tight md:text-5xl">
+                 Team Intelligence
+               </h1>
+-              <p className="mt-3 text-slate-400">
++              <p className="mt-3 text-[#4A6357]">
+                 Explore team performance, historical records and head-to-head battles.
+               </p>
+             </div>
+ 
+-            <div className="rounded-xl border border-cyan-400/20 bg-cyan-400/10 px-4 py-3">
+-              <p className="text-xs uppercase tracking-wider text-cyan-300">
++            <div className="rounded-xl border border-[#1B5E43]/25 bg-[#1B5E43]/10 px-4 py-3">
++              <p className="text-xs uppercase tracking-wider text-[#1B5E43]">
+                 Current coverage
+               </p>
+               <p className="mt-1 text-lg font-bold">IPL · T20</p>
+@@ -146,13 +146,13 @@ export default function TeamsPage() {
+         </div>
+ 
+         {error && (
+-          <div className="mb-6 rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-300">
++          <div className="mb-6 rounded-xl border border-[#9B2C2C]/30 bg-[#9B2C2C]/[0.07] p-4 text-sm text-[#9B2C2C]">
+             {error}
+           </div>
+         )}
+ 
+         {loading ? (
+-          <div className="rounded-2xl border border-white/10 bg-[#111827] p-12 text-center text-slate-400">
++          <div className="rounded-2xl border border-[#E3DCCD] bg-white p-12 text-center text-[#4A6357]">
+             Loading teams...
+           </div>
+         ) : (
+@@ -160,8 +160,8 @@ export default function TeamsPage() {
+             <section className="mb-8">
+               <div className="mb-4 flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+                 <div>
+-                  <h2 className="text-xl font-bold">Team Directory</h2>
+-                  <p className="mt-1 text-sm text-slate-400">
++                  <h2 className="font-serif text-xl font-bold">Team Directory</h2>
++                  <p className="mt-1 text-sm text-[#4A6357]">
+                     {teams.length} teams in the current dataset
+                   </p>
+                 </div>
+@@ -170,7 +170,7 @@ export default function TeamsPage() {
+                   value={search}
+                   onChange={(event) => setSearch(event.target.value)}
+                   placeholder="Search teams..."
+-                  className="w-full rounded-xl border border-white/10 bg-[#111827] px-4 py-3 text-sm outline-none transition focus:border-cyan-400 sm:max-w-xs"
++                  className="w-full rounded-xl border border-[#E3DCCD] bg-white px-4 py-3 text-sm outline-none transition focus:border-[#1B5E43] sm:max-w-xs"
+                 />
+               </div>
+ 
+@@ -179,24 +179,24 @@ export default function TeamsPage() {
+                   <button
+                     key={team.id}
+                     onClick={() => setSelectedTeam(team.id)}
+-                    className={`rounded-2xl border p-5 text-left transition hover:-translate-y-1 hover:border-cyan-400/50 ${
++                    className={`rounded-2xl border p-5 text-left transition hover:-translate-y-1 hover:border-[#1B5E43]/50 ${
+                       selectedTeam === team.id
+-                        ? "border-cyan-400 bg-cyan-400/10"
+-                        : "border-white/10 bg-[#111827]"
++                        ? "border-[#1B5E43] bg-[#1B5E43]/10"
++                        : "border-[#E3DCCD] bg-white"
+                     }`}
+                   >
+                     <div className="flex items-start justify-between gap-3">
+                       <div>
+                         <h3 className="font-bold">{team.name}</h3>
+-                        <p className="mt-1 text-xs text-slate-500">
++                        <p className="mt-1 text-xs text-[#4A6357]">
+                           {team.short_name || team.country || "IPL team"}
+                         </p>
+                       </div>
+-                      <span className="rounded-lg bg-white/5 px-2 py-1 text-xs text-slate-300">
++                      <span className="rounded-lg bg-[#F2EDE3] px-2 py-1 text-xs text-[#33544A]">
+                         {team.matches_played}
+                       </span>
+                     </div>
+-                    <p className="mt-4 text-xs text-slate-500">
++                    <p className="mt-4 text-xs text-[#4A6357]">
+                       Matches represented in dataset
+                     </p>
+                   </button>
+@@ -204,7 +204,7 @@ export default function TeamsPage() {
+               </div>
+ 
+               {filteredTeams.length === 0 && (
+-                <p className="rounded-xl border border-white/10 bg-[#111827] p-6 text-center text-slate-400">
++                <p className="rounded-xl border border-[#E3DCCD] bg-white p-6 text-center text-[#4A6357]">
+                   No teams found.
+                 </p>
+               )}
+@@ -212,24 +212,24 @@ export default function TeamsPage() {
+ 
+             <section className="mb-8">
+               <div className="mb-4">
+-                <h2 className="text-xl font-bold">Team Performance</h2>
+-                <p className="mt-1 text-sm text-slate-400">
++                <h2 className="font-serif text-xl font-bold">Team Performance</h2>
++                <p className="mt-1 text-sm text-[#4A6357]">
+                   Historical IPL T20 performance for {selectedTeamName}
+                 </p>
+               </div>
+ 
+               {detailLoading ? (
+-                <div className="rounded-2xl border border-white/10 bg-[#111827] p-10 text-center text-slate-400">
++                <div className="rounded-2xl border border-[#E3DCCD] bg-white p-10 text-center text-[#4A6357]">
+                   Loading team statistics...
+                 </div>
+               ) : overview ? (
+                 <>
+-                  <div className="mb-4 rounded-2xl border border-cyan-400/20 bg-gradient-to-br from-[#14243a] to-[#111827] p-6">
+-                    <p className="text-sm text-cyan-300">Selected team</p>
++                  <div className="mb-4 rounded-2xl border border-[#1B5E43]/25 bg-gradient-to-br from-[#FBF8F2] to-white p-6">
++                    <p className="text-sm text-[#1B5E43]">Selected team</p>
+                     <h3 className="mt-2 text-3xl font-bold">
+                       {overview.team_name}
+                     </h3>
+-                    <p className="mt-2 text-sm text-slate-400">
++                    <p className="mt-2 text-sm text-[#4A6357]">
+                       {overview.matches_played} matches in the loaded dataset
+                     </p>
+                   </div>
+@@ -249,25 +249,25 @@ export default function TeamsPage() {
+                     ].map((stat) => (
+                       <div
+                         key={stat.label}
+-                        className="rounded-2xl border border-white/10 bg-[#111827] p-5"
++                        className="rounded-2xl border border-[#E3DCCD] bg-white p-5"
+                       >
+-                        <p className="text-sm text-slate-400">{stat.label}</p>
++                        <p className="text-sm text-[#4A6357]">{stat.label}</p>
+                         <p className="mt-3 text-3xl font-bold">{stat.value}</p>
+                       </div>
+                     ))}
+                   </div>
+ 
+                   <div className="mt-4 grid gap-4 sm:grid-cols-2">
+-                    <div className="rounded-xl border border-white/10 bg-[#111827] p-5">
+-                      <p className="text-sm text-slate-400">
++                    <div className="rounded-xl border border-[#E3DCCD] bg-white p-5">
++                      <p className="text-sm text-[#4A6357]">
+                         Level after regular innings
+                       </p>
+                       <p className="mt-2 text-2xl font-bold">
+                         {overview.level_after_regular_innings}
+                       </p>
+                     </div>
+-                    <div className="rounded-xl border border-white/10 bg-[#111827] p-5">
+-                      <p className="text-sm text-slate-400">
++                    <div className="rounded-xl border border-[#E3DCCD] bg-white p-5">
++                      <p className="text-sm text-[#4A6357]">
+                         Unknown results
+                       </p>
+                       <p className="mt-2 text-2xl font-bold">
+@@ -277,28 +277,28 @@ export default function TeamsPage() {
+                   </div>
+                 </>
+               ) : (
+-                <div className="rounded-xl border border-white/10 bg-[#111827] p-6 text-slate-400">
++                <div className="rounded-xl border border-[#E3DCCD] bg-white p-6 text-[#4A6357]">
+                   Select a team to view its statistics.
+                 </div>
+               )}
+             </section>
+ 
+-            <section className="rounded-2xl border border-white/10 bg-[#111827] p-6 md:p-8">
++            <section className="rounded-2xl border border-[#E3DCCD] bg-white p-6 md:p-8">
+               <div className="mb-6">
+-                <p className="text-sm font-semibold uppercase tracking-widest text-cyan-400">
++                <p className="text-sm font-semibold uppercase tracking-widest text-[#1B5E43]">
+                   Rivalry analytics
+                 </p>
+-                <h2 className="mt-2 text-2xl font-bold">
++                <h2 className="font-serif mt-2 text-2xl font-bold">
+                   Head-to-Head Comparison
+                 </h2>
+-                <p className="mt-2 text-sm text-slate-400">
++                <p className="mt-2 text-sm text-[#4A6357]">
+                   Compare the historical records of two teams.
+                 </p>
+               </div>
+ 
+               <div className="grid gap-4 md:grid-cols-2">
+                 <div>
+-                  <label className="mb-2 block text-sm text-slate-400">
++                  <label className="mb-2 block text-sm text-[#4A6357]">
+                     First team
+                   </label>
+                   <select
+@@ -306,7 +306,7 @@ export default function TeamsPage() {
+                     onChange={(event) =>
+                       setSelectedTeam(Number(event.target.value))
+                     }
+-                    className="w-full rounded-xl border border-white/10 bg-[#080d18] px-4 py-3 outline-none focus:border-cyan-400"
++                    className="w-full rounded-xl border border-[#E3DCCD] bg-[#F7F4EE] px-4 py-3 outline-none focus:border-[#1B5E43]"
+                   >
+                     {teams.map((team) => (
+                       <option key={team.id} value={team.id}>
+@@ -317,7 +317,7 @@ export default function TeamsPage() {
+                 </div>
+ 
+                 <div>
+-                  <label className="mb-2 block text-sm text-slate-400">
++                  <label className="mb-2 block text-sm text-[#4A6357]">
+                     Opponent
+                   </label>
+                   <select
+@@ -325,7 +325,7 @@ export default function TeamsPage() {
+                     onChange={(event) =>
+                       setOpponentTeam(Number(event.target.value))
+                     }
+-                    className="w-full rounded-xl border border-white/10 bg-[#080d18] px-4 py-3 outline-none focus:border-cyan-400"
++                    className="w-full rounded-xl border border-[#E3DCCD] bg-[#F7F4EE] px-4 py-3 outline-none focus:border-[#1B5E43]"
+                   >
+                     {teams
+                       .filter((team) => team.id !== selectedTeam)
+@@ -339,24 +339,24 @@ export default function TeamsPage() {
+               </div>
+ 
+               {selectedTeam === opponentTeam ? (
+-                <p className="mt-6 text-sm text-amber-300">
++                <p className="mt-6 text-sm text-[#A84A22]">
+                   Please select two different teams.
+                 </p>
+               ) : headToHead ? (
+                 <div className="mt-8">
+                   <div className="grid grid-cols-3 items-center gap-3 text-center">
+                     <div>
+-                      <p className="text-sm text-slate-400">
++                      <p className="text-sm text-[#4A6357]">
+                         {headToHead.team_name}
+                       </p>
+-                      <p className="mt-3 text-4xl font-bold text-cyan-300">
++                      <p className="mt-3 text-4xl font-bold text-[#1B5E43]">
+                         {headToHead.team_wins}
+                       </p>
+-                      <p className="mt-1 text-xs text-slate-500">Wins</p>
++                      <p className="mt-1 text-xs text-[#4A6357]">Wins</p>
+                     </div>
+ 
+                     <div>
+-                      <p className="text-xs uppercase tracking-widest text-slate-500">
++                      <p className="text-xs uppercase tracking-widest text-[#4A6357]">
+                         Matches
+                       </p>
+                       <p className="mt-3 text-3xl font-bold">
+@@ -365,21 +365,21 @@ export default function TeamsPage() {
+                     </div>
+ 
+                     <div>
+-                      <p className="text-sm text-slate-400">
++                      <p className="text-sm text-[#4A6357]">
+                         {headToHead.opponent_name}
+                       </p>
+-                      <p className="mt-3 text-4xl font-bold text-violet-300">
++                      <p className="mt-3 text-4xl font-bold text-[#1B5E43]">
+                         {headToHead.opponent_wins}
+                       </p>
+-                      <p className="mt-1 text-xs text-slate-500">Wins</p>
++                      <p className="mt-1 text-xs text-[#4A6357]">Wins</p>
+                     </div>
+                   </div>
+ 
+-                  <div className="mt-8 flex h-3 overflow-hidden rounded-full bg-white/5">
++                  <div className="mt-8 flex h-3 overflow-hidden rounded-full bg-[#F2EDE3]">
+                     {headToHead.matches_played > 0 && (
+                       <>
+                         <div
+-                          className="bg-cyan-400"
++                          className="bg-[#1B5E43] text-[#F7F4EE]"
+                           style={{
+                             width: `${
+                               (headToHead.team_wins /
+@@ -389,7 +389,7 @@ export default function TeamsPage() {
+                           }}
+                         />
+                         <div
+-                          className="bg-violet-400"
++                          className="bg-[#1B5E43] text-[#F7F4EE]"
+                           style={{
+                             width: `${
+                               (headToHead.opponent_wins /
+@@ -402,29 +402,29 @@ export default function TeamsPage() {
+                     )}
+                   </div>
+ 
+-                  <div className="mt-5 grid grid-cols-2 gap-3 text-sm text-slate-400">
++                  <div className="mt-5 grid grid-cols-2 gap-3 text-sm text-[#4A6357]">
+                     <p>
+                       Level after regular innings:{" "}
+-                      <span className="font-semibold text-white">
++                      <span className="font-semibold text-[#14261F]">
+                         {headToHead.level_after_regular_innings}
+                       </span>
+                     </p>
+                     <p className="text-right">
+                       Unknown results:{" "}
+-                      <span className="font-semibold text-white">
++                      <span className="font-semibold text-[#14261F]">
+                         {headToHead.unknown_results}
+                       </span>
+                     </p>
+                   </div>
+                 </div>
+               ) : (
+-                <div className="mt-8 rounded-xl border border-white/5 bg-[#080d18] p-8 text-center text-sm text-slate-400">
++                <div className="mt-8 rounded-xl border border-[#EDE7DA] bg-[#F7F4EE] p-8 text-center text-sm text-[#4A6357]">
+                   Loading head-to-head statistics...
+                 </div>
+               )}
+             </section>
+ 
+-            <p className="mt-6 text-center text-xs leading-6 text-slate-500">
++            <p className="mt-6 text-center text-xs leading-6 text-[#4A6357]">
+               Data coverage: IPL T20 matches currently loaded from Cricsheet.
+               Historical franchise names are maintained as separate team
+               records. "Level after regular innings" does not necessarily
+diff --git a/frontend/lib/api.ts b/frontend/lib/api.ts
+index f921c2d..a734a2f 100644
+--- a/frontend/lib/api.ts
++++ b/frontend/lib/api.ts
+@@ -536,3 +536,53 @@ export async function getMatch(matchId: number): Promise<MatchDetail> {
+   const result = await response.json();
+   return result.data;
+ }
++
++export interface LeadingScorer {
++  player_id: number;
++  player_name: string;
++  runs: number;
++  balls: number;
++  strike_rate: number;
++  innings: number;
++}
++
++export interface LeadingBowler {
++  player_id: number;
++  player_name: string;
++  wickets: number;
++  runs_conceded: number;
++  legal_balls: number;
++  overs: string;
++  economy_rate: number;
++}
++
++export interface HighestTotal {
++  match_id: number;
++  team: string | null;
++  opponent: string | null;
++  runs: number;
++  wickets: number;
++  legal_balls: number;
++  overs: string;
++  date: string | null;
++}
++
++export interface Insights {
++  leading_run_scorers: LeadingScorer[];
++  leading_wicket_takers: LeadingBowler[];
++  highest_team_totals: HighestTotal[];
++}
++
++export async function getInsights(limit = 3): Promise<Insights> {
++  const response = await fetch(
++    `${API_BASE_URL}/api/v1/insights?limit=${limit}`,
++    { cache: "no-store" }
++  );
++
++  if (!response.ok) {
++    throw new Error("Failed to fetch insights");
++  }
++
++  const result = await response.json();
++  return result.data;
++}
+diff --git a/frontend/lib/format.ts b/frontend/lib/format.ts
+new file mode 100644
+index 0000000..8c939e1
+--- /dev/null
++++ b/frontend/lib/format.ts
+@@ -0,0 +1,53 @@
++import type { MatchInningsSummary, MatchTeam } from "@/lib/api";
++
++export type MatchResultShape = {
++  winner: MatchTeam | null;
++  innings: MatchInningsSummary[];
++};
++
++export function formatDate(value: string | null) {
++  if (!value) return "Date unknown";
++  const date = new Date(`${value}T00:00:00`);
++  if (Number.isNaN(date.getTime())) return value;
++  return date.toLocaleDateString("en-IN", {
++    day: "numeric",
++    month: "short",
++    year: "numeric",
++  });
++}
++
++export function resultLabel(match: MatchResultShape) {
++  if (!match.winner) return "No result recorded";
++
++  // With two innings the margin can be worked out from the totals we store:
++  // a successful chase is won by the wickets left, otherwise by the run gap.
++  if (match.innings.length === 2) {
++    const [first, second] = match.innings;
++    const wonBattingSecond = second.team?.id === match.winner.id;
++
++    if (wonBattingSecond) {
++      const wicketsInHand = 10 - second.wickets;
++      if (wicketsInHand > 0) {
++        return `${match.winner.name} won by ${wicketsInHand} wicket${
++          wicketsInHand === 1 ? "" : "s"
++        }`;
++      }
++      return `${match.winner.name} won`;
++    }
++
++    if (first.team?.id === match.winner.id) {
++      const margin = first.runs - second.runs;
++      if (margin > 0) {
++        return `${match.winner.name} won by ${margin} run${
++          margin === 1 ? "" : "s"
++        }`;
++      }
++    }
++  }
++
++  return `${match.winner.name} won`;
++}
++
++export function teamName(innings: { team: MatchTeam | null }) {
++  return innings.team?.short_name ?? innings.team?.name ?? "Unknown";
++}

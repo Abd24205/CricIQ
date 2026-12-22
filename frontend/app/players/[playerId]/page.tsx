@@ -28,13 +28,13 @@ function StatCard({
   description?: string;
 }) {
   return (
-    <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
-      <p className="text-xs font-medium uppercase tracking-wider text-slate-500">
+    <div className="rounded-xl border border-[#E3DCCD] bg-white p-5">
+      <p className="text-xs font-medium uppercase tracking-wider text-[#4A6357]">
         {label}
       </p>
-      <p className="mt-3 text-2xl font-bold text-white">{value}</p>
+      <p className="mt-3 text-2xl font-bold text-[#14261F]">{value}</p>
       {description && (
-        <p className="mt-2 text-xs text-slate-500">{description}</p>
+        <p className="mt-2 text-xs text-[#4A6357]">{description}</p>
       )}
     </div>
   );
@@ -53,32 +53,32 @@ function PhaseCard({
   stats: ShotAnalysis["phases"]["powerplay"];
 }) {
   return (
-    <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
-      <p className="text-sm font-semibold text-blue-400">{name}</p>
+    <div className="rounded-xl border border-[#E3DCCD] bg-white p-5">
+      <p className="text-sm font-semibold text-[#1B5E43]">{name}</p>
 
-      <p className="mt-3 text-3xl font-bold text-white">
+      <p className="mt-3 text-3xl font-bold text-[#14261F]">
         {formatValue(stats.strike_rate)}
       </p>
-      <p className="text-xs text-slate-500">Strike rate</p>
+      <p className="text-xs text-[#4A6357]">Strike rate</p>
 
       <div className="mt-5 grid grid-cols-2 gap-4">
         <div>
-          <p className="text-xl font-semibold text-white">{stats.runs}</p>
-          <p className="text-xs text-slate-500">Runs</p>
+          <p className="text-xl font-semibold text-[#14261F]">{stats.runs}</p>
+          <p className="text-xs text-[#4A6357]">Runs</p>
         </div>
         <div>
-          <p className="text-xl font-semibold text-white">
+          <p className="text-xl font-semibold text-[#14261F]">
             {stats.balls_faced}
           </p>
-          <p className="text-xs text-slate-500">Balls faced</p>
+          <p className="text-xs text-[#4A6357]">Balls faced</p>
         </div>
         <div>
-          <p className="text-xl font-semibold text-white">{stats.fours}</p>
-          <p className="text-xs text-slate-500">Fours</p>
+          <p className="text-xl font-semibold text-[#14261F]">{stats.fours}</p>
+          <p className="text-xs text-[#4A6357]">Fours</p>
         </div>
         <div>
-          <p className="text-xl font-semibold text-white">{stats.sixes}</p>
-          <p className="text-xs text-slate-500">Sixes</p>
+          <p className="text-xl font-semibold text-[#14261F]">{stats.sixes}</p>
+          <p className="text-xs text-[#4A6357]">Sixes</p>
         </div>
       </div>
     </div>
@@ -167,9 +167,9 @@ function PlayerProfileContent() {
 
   if (loading) {
     return (
-      <main className="min-h-screen bg-slate-950 px-6 py-12 text-white">
+      <main className="min-h-screen bg-[#F7F4EE] px-6 py-12 text-[#14261F]">
         <div className="mx-auto max-w-6xl">
-          <p className="animate-pulse text-slate-400">
+          <p className="animate-pulse text-[#4A6357]">
             Loading player intelligence...
           </p>
         </div>
@@ -179,12 +179,12 @@ function PlayerProfileContent() {
 
   if (error || !profile) {
     return (
-      <main className="min-h-screen bg-slate-950 px-6 py-12 text-white">
+      <main className="min-h-screen bg-[#F7F4EE] px-6 py-12 text-[#14261F]">
         <div className="mx-auto max-w-6xl">
-          <p className="text-red-400">{error || "Player not found."}</p>
+          <p className="text-[#9B2C2C]">{error || "Player not found."}</p>
           <Link
             href="/"
-            className="mt-6 inline-block text-sm text-blue-400 hover:text-blue-300"
+            className="mt-6 inline-block text-sm text-[#1B5E43] hover:text-[#17553C]"
           >
             ← Back to dashboard
           </Link>
@@ -214,64 +214,64 @@ function PlayerProfileContent() {
     : 1;
 
   return (
-    <main className="min-h-screen bg-slate-950 px-6 py-8 text-white">
+    <main className="min-h-screen bg-[#F7F4EE] px-6 py-8 text-[#14261F]">
       <div className="mx-auto max-w-6xl">
 
         <Link
           href="/"
-          className="text-sm text-slate-400 transition hover:text-white"
+          className="text-sm text-[#4A6357] transition hover:text-[#14261F]"
         >
           ← Back to dashboard
         </Link>
 
         {/* Player profile */}
-        <section className="mt-8 rounded-2xl border border-slate-800 bg-gradient-to-br from-slate-900 to-slate-950 p-7">
+        <section className="mt-8 rounded-2xl border border-[#E3DCCD] bg-gradient-to-br from-[#F7F4EE] to-[#F7F4EE] p-7">
           <div className="flex flex-col gap-5 md:flex-row md:items-center md:justify-between">
             <div>
-              <p className="text-xs font-semibold uppercase tracking-[0.2em] text-blue-400">
+              <p className="text-xs font-semibold uppercase tracking-[0.2em] text-[#1B5E43]">
                 CricIQ · Player Intelligence
               </p>
 
-              <h1 className="mt-3 text-4xl font-bold tracking-tight">
+              <h1 className="font-serif mt-3 text-4xl font-bold tracking-tight">
                 {displayName}
               </h1>
 
-              <p className="mt-3 text-sm text-slate-400">
+              <p className="mt-3 text-sm text-[#4A6357]">
                 {profile.country || "Country unavailable"}
                 {" · "}
                 {profile.playing_role || "Role unavailable"}
               </p>
             </div>
 
-            <div className="rounded-xl border border-slate-700 bg-slate-950/70 px-5 py-4">
-              <p className="text-xs text-slate-500">PLAYER ID</p>
+            <div className="rounded-xl border border-[#DCD4C4] bg-[#F7F4EE]/70 px-5 py-4">
+              <p className="text-xs text-[#4A6357]">PLAYER ID</p>
               <p className="mt-1 text-xl font-semibold">{profile.id}</p>
             </div>
           </div>
 
-          <div className="mt-7 grid gap-4 border-t border-slate-800 pt-6 sm:grid-cols-3">
+          <div className="mt-7 grid gap-4 border-t border-[#E3DCCD] pt-6 sm:grid-cols-3">
             <div>
-              <p className="text-xs text-slate-500">Batting style</p>
+              <p className="text-xs text-[#4A6357]">Batting style</p>
               <p className="mt-1 text-sm font-medium">
                 {profile.batting_style || "Not available"}
               </p>
             </div>
 
             <div>
-              <p className="text-xs text-slate-500">Bowling style</p>
+              <p className="text-xs text-[#4A6357]">Bowling style</p>
               <p className="mt-1 text-sm font-medium">
                 {profile.bowling_style || "Not available"}
               </p>
             </div>
 
             <div>
-              <p className="text-xs text-slate-500">Profile source</p>
+              <p className="text-xs text-[#4A6357]">Profile source</p>
               {profile.source_url ? (
                 <a
                   href={profile.source_url}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="mt-1 inline-block text-sm font-medium text-blue-400 hover:text-blue-300"
+                  className="mt-1 inline-block text-sm font-medium text-[#1B5E43] hover:text-[#17553C]"
                 >
                   {profile.profile_source || "View source"} ↗
                 </a>
@@ -287,8 +287,8 @@ function PlayerProfileContent() {
         {/* Batting intelligence */}
         <section className="mt-10">
           <div className="mb-5">
-            <h2 className="text-xl font-semibold">Batting Intelligence</h2>
-            <p className="mt-1 text-xs text-slate-500">
+            <h2 className="font-serif text-xl font-semibold">Batting Intelligence</h2>
+            <p className="mt-1 text-xs text-[#4A6357]">
               T20 · IPL historical dataset
             </p>
           </div>
@@ -305,7 +305,7 @@ function PlayerProfileContent() {
               <StatCard label="Boundary %" value={`${formatValue(batting.boundary_percentage)}%`} />
             </div>
           ) : (
-            <p className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-sm text-slate-400">
+            <p className="rounded-xl border border-[#E3DCCD] bg-white p-5 text-sm text-[#4A6357]">
               Batting statistics are not available for this player.
             </p>
           )}
@@ -314,8 +314,8 @@ function PlayerProfileContent() {
         {/* Bowling intelligence */}
         <section className="mt-10">
           <div className="mb-5">
-            <h2 className="text-xl font-semibold">Bowling Intelligence</h2>
-            <p className="mt-1 text-xs text-slate-500">
+            <h2 className="font-serif text-xl font-semibold">Bowling Intelligence</h2>
+            <p className="mt-1 text-xs text-[#4A6357]">
               T20 · IPL historical dataset
             </p>
           </div>
@@ -332,7 +332,7 @@ function PlayerProfileContent() {
               <StatCard label="Legal balls" value={bowling.legal_balls} />
             </div>
           ) : (
-            <p className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-sm text-slate-400">
+            <p className="rounded-xl border border-[#E3DCCD] bg-white p-5 text-sm text-[#4A6357]">
               Bowling statistics are not available for this player.
             </p>
           )}
@@ -342,13 +342,13 @@ function PlayerProfileContent() {
 {/* Player strengths and weaknesses */}
 <section className="mt-12">
   <div className="mb-5">
-    <p className="text-xs font-semibold uppercase tracking-[0.2em] text-blue-400">
+    <p className="text-xs font-semibold uppercase tracking-[0.2em] text-[#1B5E43]">
       Performance Intelligence
     </p>
-    <h2 className="mt-2 text-2xl font-bold">
+    <h2 className="font-serif mt-2 text-2xl font-bold">
       Strengths & Weaknesses
     </h2>
-    <p className="mt-1 text-sm text-slate-500">
+    <p className="mt-1 text-sm text-[#4A6357]">
       Statistical insights generated from the available T20 dataset.
     </p>
   </div>
@@ -385,9 +385,9 @@ function PlayerProfileContent() {
         ].map((group) => (
           <div
             key={group.title}
-            className="rounded-2xl border border-slate-800 bg-slate-900/70 p-6"
+            className="rounded-2xl border border-[#E3DCCD] bg-white p-6"
           >
-            <h3 className="mb-4 text-lg font-semibold text-white">
+            <h3 className="mb-4 text-lg font-semibold text-[#14261F]">
               {group.title}
             </h3>
 
@@ -396,16 +396,16 @@ function PlayerProfileContent() {
                 {group.items.map((item, index) => (
                   <div
                     key={`${item.metric}-${index}`}
-                    className="rounded-xl border border-slate-800 bg-slate-950/70 p-4"
+                    className="rounded-xl border border-[#E3DCCD] bg-[#F7F4EE]/70 p-4"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h4 className="font-semibold text-white">
+                      <h4 className="font-semibold text-[#14261F]">
                         {item.title}
                       </h4>
                       <span
                         className={`rounded-full px-2.5 py-1 text-xs font-medium ${
                           group.color === "emerald"
-                            ? "bg-emerald-500/10 text-emerald-400"
+                            ? "bg-[#A84A22]/10 text-[#A84A22]"
                             : "bg-rose-500/10 text-rose-400"
                         }`}
                       >
@@ -415,15 +415,15 @@ function PlayerProfileContent() {
                       </span>
                     </div>
 
-                    <p className="mt-2 text-sm leading-6 text-slate-400">
+                    <p className="mt-2 text-sm leading-6 text-[#4A6357]">
                       {item.description}
                     </p>
 
-                    <div className="mt-3 flex items-center justify-between gap-3 border-t border-slate-800 pt-3">
-                      <span className="text-xs text-slate-500">
+                    <div className="mt-3 flex items-center justify-between gap-3 border-t border-[#E3DCCD] pt-3">
+                      <span className="text-xs text-[#4A6357]">
                         {item.metric.replaceAll("_", " ")}
                       </span>
-                      <span className="text-sm font-semibold text-white">
+                      <span className="text-sm font-semibold text-[#14261F]">
                         {item.value.toFixed(2)}
                         {item.metric.includes("percentage") ||
                         item.metric.includes("dot_ball_percentage")
@@ -435,14 +435,14 @@ function PlayerProfileContent() {
                 ))}
               </div>
             ) : (
-              <p className="text-sm text-slate-500">{group.empty}</p>
+              <p className="text-sm text-[#4A6357]">{group.empty}</p>
             )}
           </div>
         ))}
       </div>
 
-      <div className="mt-5 rounded-2xl border border-slate-800 bg-slate-900/70 p-6">
-        <h3 className="text-lg font-semibold text-white">
+      <div className="mt-5 rounded-2xl border border-[#E3DCCD] bg-white p-6">
+        <h3 className="text-lg font-semibold text-[#14261F]">
           Additional Observations
         </h3>
 
@@ -451,36 +451,36 @@ function PlayerProfileContent() {
             {insights.observations.map((item, index) => (
               <div
                 key={`${item.metric}-${index}`}
-                className="rounded-xl bg-slate-950/70 p-4"
+                className="rounded-xl bg-[#F7F4EE]/70 p-4"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h4 className="font-medium text-white">{item.title}</h4>
-                  <span className="text-xs text-amber-400">
+                  <h4 className="font-medium text-[#14261F]">{item.title}</h4>
+                  <span className="text-xs text-[#A84A22]">
                     {item.evidence_level.replaceAll("_", " ")}
                   </span>
                 </div>
-                <p className="mt-2 text-sm leading-6 text-slate-400">
+                <p className="mt-2 text-sm leading-6 text-[#4A6357]">
                   {item.description}
                 </p>
               </div>
             ))}
           </div>
         ) : (
-          <p className="mt-3 text-sm text-slate-500">
+          <p className="mt-3 text-sm text-[#4A6357]">
             No additional observations for this player.
           </p>
         )}
       </div>
 
-      <p className="mt-4 text-xs leading-6 text-slate-500">
+      <p className="mt-4 text-xs leading-6 text-[#4A6357]">
         These insights use heuristic thresholds and the currently loaded
         Cricsheet dataset. They are statistical indicators, not definitive
         judgements of a player's ability.
       </p>
     </>
   ) : (
-    <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-      <p className="text-sm text-slate-400">
+    <div className="rounded-xl border border-[#E3DCCD] bg-white p-5">
+      <p className="text-sm text-[#4A6357]">
         Player insights are currently unavailable.
       </p>
     </div>
@@ -491,11 +491,11 @@ function PlayerProfileContent() {
         {/* Shot analysis */}
         <section className="mt-12">
           <div className="mb-5">
-            <p className="text-xs font-semibold uppercase tracking-[0.2em] text-blue-400">
+            <p className="text-xs font-semibold uppercase tracking-[0.2em] text-[#1B5E43]">
               Advanced Analytics
             </p>
-            <h2 className="mt-2 text-2xl font-bold">Shot Analysis</h2>
-            <p className="mt-1 text-sm text-slate-500">
+            <h2 className="font-serif mt-2 text-2xl font-bold">Shot Analysis</h2>
+            <p className="mt-1 text-sm text-[#4A6357]">
               Scoring patterns and performance across T20 innings phases.
             </p>
           </div>
@@ -522,9 +522,9 @@ function PlayerProfileContent() {
               </div>
 
               {/* Run distribution */}
-              <div className="mt-6 rounded-2xl border border-slate-800 bg-slate-900/70 p-6">
+              <div className="mt-6 rounded-2xl border border-[#E3DCCD] bg-white p-6">
                 <h3 className="text-lg font-semibold">Run Distribution</h3>
-                <p className="mt-1 text-xs text-slate-500">
+                <p className="mt-1 text-xs text-[#4A6357]">
                   Number of deliveries grouped by runs scored
                 </p>
 
@@ -537,15 +537,15 @@ function PlayerProfileContent() {
                     return (
                       <div key={item.key}>
                         <div className="mb-2 flex items-center justify-between text-sm">
-                          <span className="text-slate-300">{item.label}</span>
-                          <span className="font-semibold text-white">
+                          <span className="text-[#33544A]">{item.label}</span>
+                          <span className="font-semibold text-[#14261F]">
                             {count.toLocaleString("en-IN")}
                           </span>
                         </div>
 
-                        <div className="h-2.5 overflow-hidden rounded-full bg-slate-800">
+                        <div className="h-2.5 overflow-hidden rounded-full bg-[#EFE9DE]">
                           <div
-                            className="h-full rounded-full bg-blue-500 transition-all"
+                            className="h-full rounded-full bg-[#1B5E43] transition-all text-[#F7F4EE]"
                             style={{ width: `${percentage}%` }}
                           />
                         </div>
@@ -593,28 +593,28 @@ function PlayerProfileContent() {
               </div>
 
               {/* Data availability */}
-              <div className="mt-6 rounded-xl border border-slate-800 bg-slate-900/70 p-5">
-                <h3 className="font-semibold text-white">
+              <div className="mt-6 rounded-xl border border-[#E3DCCD] bg-white p-5">
+                <h3 className="font-semibold text-[#14261F]">
                   Shot Tracking Availability
                 </h3>
 
                 <div className="mt-4 grid gap-3 sm:grid-cols-2">
-                  <div className="flex items-center justify-between rounded-lg bg-slate-950 p-3">
-                    <span className="text-sm text-slate-400">
+                  <div className="flex items-center justify-between rounded-lg bg-[#F7F4EE] p-3">
+                    <span className="text-sm text-[#4A6357]">
                       Shot coordinates
                     </span>
-                    <span className="text-sm font-medium text-amber-400">
+                    <span className="text-sm font-medium text-[#A84A22]">
                       {shotAnalysis.shot_coordinates_available
                         ? "Available"
                         : "Not available"}
                     </span>
                   </div>
 
-                  <div className="flex items-center justify-between rounded-lg bg-slate-950 p-3">
-                    <span className="text-sm text-slate-400">
+                  <div className="flex items-center justify-between rounded-lg bg-[#F7F4EE] p-3">
+                    <span className="text-sm text-[#4A6357]">
                       Shot direction
                     </span>
-                    <span className="text-sm font-medium text-amber-400">
+                    <span className="text-sm font-medium text-[#A84A22]">
                       {shotAnalysis.shot_direction_available
                         ? "Available"
                         : "Not available"}
@@ -622,20 +622,20 @@ function PlayerProfileContent() {
                   </div>
                 </div>
 
-                <p className="mt-4 text-xs leading-6 text-slate-500">
+                <p className="mt-4 text-xs leading-6 text-[#4A6357]">
                   Wagon wheels and shot-direction visualisations require
                   actual shot-location data. CricIQ will not generate
                   misleading shot maps when those coordinates are unavailable.
                 </p>
               </div>
 
-              <p className="mt-4 text-xs text-slate-500">
+              <p className="mt-4 text-xs text-[#4A6357]">
                 Dataset: {shotAnalysis.dataset_scope}
               </p>
             </>
           ) : (
-            <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-              <p className="text-sm text-slate-400">
+            <div className="rounded-xl border border-[#E3DCCD] bg-white p-5">
+              <p className="text-sm text-[#4A6357]">
                 Shot analysis is currently unavailable for this player.
               </p>
             </div>
@@ -643,11 +643,11 @@ function PlayerProfileContent() {
         </section>
 
         {/* Dataset coverage */}
-        <div className="mt-10 rounded-xl border border-amber-900/40 bg-amber-950/20 p-5">
-          <p className="text-sm font-medium text-amber-300">
+        <div className="mt-10 rounded-xl border border-[#A84A22]/30/40 bg-[#A84A22]/[0.08]/20 p-5">
+          <p className="text-sm font-medium text-[#A84A22]">
             Dataset coverage note
           </p>
-          <p className="mt-2 text-xs leading-6 text-slate-400">
+          <p className="mt-2 text-xs leading-6 text-[#4A6357]">
             These statistics are calculated from CricIQ's currently ingested
             Cricsheet IPL ball-by-ball dataset. They represent the available
             IPL historical records, not the player's complete career across
@@ -665,9 +665,9 @@ export default function PlayerProfilePage() {
   return (
     <Suspense
       fallback={
-        <main className="min-h-screen bg-slate-950 px-6 py-12 text-white">
+        <main className="min-h-screen bg-[#F7F4EE] px-6 py-12 text-[#14261F]">
           <div className="mx-auto max-w-6xl">
-            <p className="animate-pulse text-slate-400">
+            <p className="animate-pulse text-[#4A6357]">
               Loading player intelligence...
             </p>
           </div>

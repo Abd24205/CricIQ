@@ -163,12 +163,12 @@ export default function ComparePage() {
 
   function renderMetrics(metrics: typeof METRICS) {
     return metrics.map((metric) => (
-      <div key={metric.key} className="border-b border-white/[0.06] py-5 last:border-0">
+      <div key={metric.key} className="border-b border-[#E7E0D3] py-5 last:border-0">
         <div className="mb-4 flex items-center justify-between">
-          <span className="text-sm font-semibold text-slate-300">
+          <span className="text-sm font-semibold text-[#33544A]">
             {metric.label}
           </span>
-          <span className="text-[10px] uppercase tracking-wider text-slate-500">
+          <span className="text-[10px] uppercase tracking-wider text-[#4A6357]">
             {metric.higher ? "Higher is better" : "Lower is better"}
           </span>
         </div>
@@ -186,26 +186,26 @@ export default function ComparePage() {
             return (
               <div key={player.player_id} className="min-w-0">
                 <div className="mb-2 flex items-center justify-between gap-2">
-                  <span className="truncate text-xs text-slate-400">
+                  <span className="truncate text-xs text-[#4A6357]">
                     {player.player_name}
                   </span>
                   <span
                     className={`shrink-0 text-sm font-bold ${
                       best === player.player_id
-                        ? "text-emerald-400"
-                        : "text-white"
+                        ? "text-[#A84A22]"
+                        : "text-[#14261F]"
                     }`}
                   >
                     {formatValue(value, metric.key)}
                   </span>
                 </div>
 
-                <div className="h-2 overflow-hidden rounded-full bg-white/[0.07]">
+                <div className="h-2 overflow-hidden rounded-full bg-[#F2EDE3]">
                   <div
                     className={`h-full rounded-full transition-all duration-500 ${
                       best === player.player_id
-                        ? "bg-emerald-400"
-                        : "bg-blue-500"
+                        ? "bg-[#A84A22]"
+                        : "bg-[#1B5E43]"
                     }`}
                     style={{ width: `${metricBarWidth(value, metric)}%` }}
                   />
@@ -219,29 +219,29 @@ export default function ComparePage() {
   }
 
   return (
-    <main className="min-h-screen bg-[#080d18] text-white">
+    <main className="min-h-screen bg-[#F7F4EE] text-[#14261F]">
       <div className="mx-auto max-w-7xl px-5 py-8 md:px-8">
         <header className="mb-10 flex flex-wrap items-center justify-between gap-4">
           <div>
-            <Link href="/" className="text-sm text-blue-400 hover:text-blue-300">
+            <Link href="/" className="text-sm text-[#1B5E43] hover:text-[#17553C]">
               ← Back to Dashboard
             </Link>
-            <h1 className="mt-4 text-3xl font-bold tracking-tight">
+            <h1 className="font-serif mt-4 text-3xl font-bold tracking-tight">
               Player Comparison
             </h1>
-            <p className="mt-2 text-sm text-slate-400">
+            <p className="mt-2 text-sm text-[#4A6357]">
               Compare cricket players across batting and bowling performance.
             </p>
           </div>
-          <div className="rounded-xl border border-blue-400/20 bg-blue-400/10 px-4 py-2 text-sm font-semibold text-blue-300">
+          <div className="rounded-xl border border-[#1B5E43]/20 bg-[#1B5E43]/10 px-4 py-2 text-sm font-semibold text-[#1B5E43]">
             CricIQ Intelligence
           </div>
         </header>
 
-        <section className="mb-8 rounded-2xl border border-white/[0.08] bg-[#111827] p-6">
+        <section className="mb-8 rounded-2xl border border-[#E7E0D3] bg-white p-6">
           <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
             <h2 className="text-lg font-bold">Select Players</h2>
-            <span className="text-xs text-slate-400">
+            <span className="text-xs text-[#4A6357]">
               {selectedPlayers.length}/4 selected · Minimum 2
             </span>
           </div>
@@ -252,13 +252,13 @@ export default function ComparePage() {
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
                 placeholder="Search player by name..."
-                className="w-full rounded-xl border border-white/10 bg-[#080d18] px-4 py-3 text-sm outline-none transition focus:border-blue-500"
+                className="w-full rounded-xl border border-[#E3DCCD] bg-[#F7F4EE] px-4 py-3 text-sm outline-none transition focus:border-[#1B5E43]"
               />
 
               {query.trim().length >= 2 && (
-                <div className="absolute z-20 mt-2 max-h-64 w-full overflow-y-auto rounded-xl border border-white/10 bg-[#172033] shadow-2xl">
+                <div className="absolute z-20 mt-2 max-h-64 w-full overflow-y-auto rounded-xl border border-[#E3DCCD] bg-[#FBF8F2] shadow-2xl">
                   {searching ? (
-                    <p className="p-4 text-sm text-slate-400">Searching...</p>
+                    <p className="p-4 text-sm text-[#4A6357]">Searching...</p>
                   ) : searchResults.length > 0 ? (
                     searchResults.map((player) => (
                       <button
@@ -268,21 +268,21 @@ export default function ComparePage() {
                           selectedPlayers.some((item) => item.id === player.id) ||
                           selectedPlayers.length >= 4
                         }
-                        className="flex w-full items-center justify-between border-b border-white/[0.05] px-4 py-3 text-left text-sm transition hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-40"
+                        className="flex w-full items-center justify-between border-b border-[#EDE7DA] px-4 py-3 text-left text-sm transition hover:bg-[#F2EDE3] disabled:cursor-not-allowed disabled:opacity-40"
                       >
                         <span>
                           <span className="block font-semibold">
                             {player.display_name || player.full_name}
                           </span>
-                          <span className="text-xs text-slate-400">
+                          <span className="text-xs text-[#4A6357]">
                             {player.country || "Country unavailable"}
                           </span>
                         </span>
-                        <span className="text-blue-400">+ Add</span>
+                        <span className="text-[#1B5E43]">+ Add</span>
                       </button>
                     ))
                   ) : (
-                    <p className="p-4 text-sm text-slate-400">
+                    <p className="p-4 text-sm text-[#4A6357]">
                       No players found.
                     </p>
                   )}
@@ -296,7 +296,7 @@ export default function ComparePage() {
                 setMatchFormat(event.target.value);
                 setComparison([]);
               }}
-              className="rounded-xl border border-white/10 bg-[#080d18] px-4 py-3 text-sm outline-none focus:border-blue-500"
+              className="rounded-xl border border-[#E3DCCD] bg-[#F7F4EE] px-4 py-3 text-sm outline-none focus:border-[#1B5E43]"
             >
               {FORMATS.map((format) => (
                 <option key={format} value={format}>
@@ -310,20 +310,20 @@ export default function ComparePage() {
             {selectedPlayers.map((player) => (
               <div
                 key={player.id}
-                className="flex items-center justify-between rounded-xl border border-blue-400/20 bg-blue-400/[0.06] p-4"
+                className="flex items-center justify-between rounded-xl border border-[#1B5E43]/20 bg-[#1B5E43]/[0.06] p-4"
               >
                 <div className="min-w-0">
                   <p className="truncate text-sm font-semibold">
                     {player.display_name || player.full_name}
                   </p>
-                  <p className="text-xs text-slate-400">
+                  <p className="text-xs text-[#4A6357]">
                     {player.country || "Player"}
                   </p>
                 </div>
                 <button
                   onClick={() => removePlayer(player.id)}
                   aria-label={`Remove ${player.full_name}`}
-                  className="ml-2 text-lg text-slate-400 hover:text-red-400"
+                  className="ml-2 text-lg text-[#4A6357] hover:text-[#9B2C2C]"
                 >
                   ×
                 </button>
@@ -332,7 +332,7 @@ export default function ComparePage() {
           </div>
 
           {selectedPlayers.length === 0 && (
-            <p className="mb-5 rounded-xl border border-dashed border-white/10 p-6 text-center text-sm text-slate-500">
+            <p className="mb-5 rounded-xl border border-dashed border-[#E3DCCD] p-6 text-center text-sm text-[#4A6357]">
               Search and add at least two players to begin.
             </p>
           )}
@@ -340,22 +340,22 @@ export default function ComparePage() {
           <button
             onClick={runComparison}
             disabled={selectedPlayers.length < 2 || loading}
-            className="rounded-xl bg-blue-600 px-6 py-3 text-sm font-bold transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-40"
+            className="rounded-xl bg-[#1B5E43] px-6 py-3 text-sm font-bold transition hover:bg-[#1B5E43] disabled:cursor-not-allowed disabled:opacity-40"
           >
             {loading ? "Comparing..." : "Compare Players →"}
           </button>
 
           {error && (
-            <p className="mt-4 text-sm text-red-400">{error}</p>
+            <p className="mt-4 text-sm text-[#9B2C2C]">{error}</p>
           )}
         </section>
 
         {comparison.length > 0 && (
           <>
-            <section className="mb-8 rounded-2xl border border-white/[0.08] bg-[#111827] p-6">
+            <section className="mb-8 rounded-2xl border border-[#E7E0D3] bg-white p-6">
               <div className="mb-6">
-                <h2 className="text-xl font-bold">Comparison Overview</h2>
-                <p className="mt-1 text-xs text-slate-400">
+                <h2 className="font-serif text-xl font-bold">Comparison Overview</h2>
+                <p className="mt-1 text-xs text-[#4A6357]">
                   {matchFormat} statistics · Current CricIQ data coverage
                 </p>
               </div>
@@ -370,19 +370,19 @@ export default function ComparePage() {
                   <Link
                     key={player.player_id}
                     href={`/players/${player.player_id}`}
-                    className="rounded-xl border border-white/[0.07] bg-white/[0.03] p-4 transition hover:border-blue-400/40"
+                    className="rounded-xl border border-[#E3DCCD] bg-[#FBF8F2] p-4 transition hover:border-[#1B5E43]/40"
                   >
                     <p className="truncate text-base font-bold">
                       {player.player_name}
                     </p>
-                    <p className="mt-3 text-xs text-slate-400">Batting runs</p>
-                    <p className="text-2xl font-bold text-blue-400">
+                    <p className="mt-3 text-xs text-[#4A6357]">Batting runs</p>
+                    <p className="text-2xl font-bold text-[#1B5E43]">
                       {player.batting.runs.toLocaleString("en-IN")}
                     </p>
-                    <p className="mt-2 text-xs text-slate-400">
+                    <p className="mt-2 text-xs text-[#4A6357]">
                       Average: {formatValue(player.batting.batting_average, "average")}
                     </p>
-                    <p className="text-xs text-slate-400">
+                    <p className="text-xs text-[#4A6357]">
                       Strike rate: {formatValue(player.batting.strike_rate, "rate")}
                     </p>
                   </Link>
@@ -390,23 +390,23 @@ export default function ComparePage() {
               </div>
             </section>
 
-            <section className="mb-8 rounded-2xl border border-white/[0.08] bg-[#111827] p-6">
-              <h2 className="mb-2 text-xl font-bold">Batting Comparison</h2>
-              <p className="mb-5 text-xs text-slate-400">
+            <section className="mb-8 rounded-2xl border border-[#E7E0D3] bg-white p-6">
+              <h2 className="font-serif mb-2 text-xl font-bold">Batting Comparison</h2>
+              <p className="mb-5 text-xs text-[#4A6357]">
                 Green highlights indicate the strongest value among selected players.
               </p>
               {renderMetrics(battingMetrics)}
             </section>
 
-            <section className="mb-8 rounded-2xl border border-white/[0.08] bg-[#111827] p-6">
-              <h2 className="mb-2 text-xl font-bold">Bowling Comparison</h2>
-              <p className="mb-5 text-xs text-slate-400">
+            <section className="mb-8 rounded-2xl border border-[#E7E0D3] bg-white p-6">
+              <h2 className="font-serif mb-2 text-xl font-bold">Bowling Comparison</h2>
+              <p className="mb-5 text-xs text-[#4A6357]">
                 Players with insufficient bowling data may have unavailable averages.
               </p>
               {renderMetrics(bowlingMetrics)}
             </section>
 
-            <p className="mb-8 text-xs leading-6 text-slate-500">
+            <p className="mb-8 text-xs leading-6 text-[#4A6357]">
               Data coverage: These statistics currently reflect CricIQ&apos;s
               ingested IPL ball-by-ball dataset. They are not complete career
               records across all T20 competitions. Bowling comparisons should
