@@ -55,6 +55,11 @@ class Delivery(Base):
     # Delivery classification
     is_legal_ball = Column(Boolean, nullable=False, default=True)
 
+    # A four or six that did not come off the middle of the bat (byes,
+    # overthrows, deflections). Its own column so boundary counts no longer
+    # need to read the raw ball JSON.
+    non_boundary = Column(Boolean, nullable=False, default=False)
+
     # Wicket information
     is_wicket = Column(Boolean, nullable=False, default=False)
     dismissal_kind = Column(String(50), nullable=True)

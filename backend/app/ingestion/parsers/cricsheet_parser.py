@@ -89,6 +89,7 @@ def parse_innings(data: dict[str, Any]) -> list[dict[str, Any]]:
                     "leg_byes": leg_byes,
                     "penalty_runs": penalty_runs,
                     "is_legal_ball": is_legal_ball,
+                    "non_boundary": bool(ball.get("non_boundary", False)),
                     "is_wicket": len(wickets_data) > 0,
                     "dismissals": [
                         {

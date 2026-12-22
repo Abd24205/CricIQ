@@ -243,11 +243,7 @@ def list_matches(
 
 
 def _batting_card(db: Session, innings_id: int) -> list[dict]:
-    is_boundary = (
-        Delivery.source_data["non_boundary"]
-        .as_boolean()
-        .is_not(True)
-    )
+    is_boundary = Delivery.non_boundary.is_(False)
 
     rows = db.execute(
         select(

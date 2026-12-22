@@ -29,11 +29,7 @@ def get_player_batting_stats(
         raise ValueError(f"Player with ID {player_id} not found")
 
     # 2. Identify genuine boundaries
-    is_boundary = (
-        Delivery.source_data["non_boundary"]
-        .as_boolean()
-        .is_not(True)
-    )
+    is_boundary = Delivery.non_boundary.is_(False)
 
     # 3. Build batting statistics query
     batting_query = select(

@@ -31,7 +31,7 @@ def get_batter_bowler_matchup(
     case(
         (
             (Delivery.batter_runs == 4)
-            & Delivery.source_data["non_boundary"].as_boolean().is_not(True),
+            & Delivery.non_boundary.is_(False),
             1,
         ),
         else_=0,
@@ -41,7 +41,7 @@ func.sum(
     case(
         (
             (Delivery.batter_runs == 6)
-            & Delivery.source_data["non_boundary"].as_boolean().is_not(True),
+            & Delivery.non_boundary.is_(False),
             1,
         ),
         else_=0,

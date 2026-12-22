@@ -54,11 +54,7 @@ def get_player_shot_analysis(
             runs_distribution[str(runs)] = count
         elif runs >= 5:
             runs_distribution["5_plus"] += count
-    is_boundary = (
-        Delivery.source_data["non_boundary"]
-        .as_boolean()
-        .is_not(True)
-    )
+    is_boundary = Delivery.non_boundary.is_(False)
     # Performance by innings phase.
     phase_query = (
         select(

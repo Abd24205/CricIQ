@@ -266,13 +266,16 @@ def create_delivery(
         leg_byes=delivery_data["leg_byes"],
         penalty_runs=delivery_data["penalty_runs"],
         is_legal_ball=delivery_data["is_legal_ball"],
+        non_boundary=delivery_data["non_boundary"],
         is_wicket=bool(dismissals),
         dismissal_kind=first_dismissal["kind"] if first_dismissal else None,
         dismissed_player_id=(
             player_ids[first_dismissal["player_out"]]
             if first_dismissal else None
         ),
-        source_data=delivery_data["source_data"]
+        # The raw ball JSON used to sit here, about 155 bytes a row of names
+        # already held as foreign keys. The one field anything read from it
+        # now has its own column, so nothing is written here at all.
     )
 
     db.add(delivery)
